@@ -27,6 +27,7 @@ import {
   NAME_MAX,
 } from './auth.js';
 import { handleGit, setSubmissionHandler, notifyBranchPush } from './git-server.js';
+import { createStaticMiddleware } from './gate/static.js';
 import { takeToken } from './ratelimit.js';
 import { logRequest, safePath, logEvent } from './logger.js';
 import {
@@ -263,6 +264,7 @@ const API_ROUTE_TABLE = [
   ['GET', '/state'],
   ['GET', '/tasks'],
   ['GET', '/leaderboard'],
+  ['GET', '/live/history'],
   ['POST', '/join'],
   ['GET', '/tasks/:id/brief'],
   ['POST', '/tasks/:id/claim'],
@@ -403,6 +405,17 @@ export function createRoutes() {
       const snap = publicSnapshot();
       const leaderboard = (snap.leaderboard || []).map((row, i) => ({ rank: i + 1, ...row }));
       res.json({ leaderboard, updatedAt: snap.serverNow });
+    })
+  );
+
+  api.get(
+    '/live/history',
+    h(async (req, res) => {
+      const deploy = await loadMod('./deploy.js');
+      const out = typeof deploy.getLiveHistory === 'function' ? deploy.getLiveHistory() : null;
+      if (out && typeof out === 'object' && !Array.isArray(out) && 'history' in out) return res.json(out);
+      const live = typeof deploy.getLiveInfo === 'function' ? deploy.getLiveInfo() : null;
+      res.json({ current: live, history: Array.isArray(out) ? out : [] });
     })
   );
 
@@ -1209,14 +1222,8 @@ export function createRoutes() {
 
   // ----- Static dashboard --------------------------------------------------
 
-  router.use(
-    express.static(CONFIG.webDir, {
-      index: 'index.html',
-      extensions: ['html'],
-      fallthrough: true,
-      redirect: false,
-    })
-  );
+  // Gzip + ETag static middleware (items 89/90) — same asset cache as /live/.
+  router.use(createStaticMiddleware(CONFIG.webDir, { cacheControl: 'no-cache' }));
 
   const webIndex = path.join(CONFIG.webDir, 'index.html');
   router.use((req, res, next) => {

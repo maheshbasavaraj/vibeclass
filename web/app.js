@@ -38,6 +38,7 @@ const STATUS_META = {
   merged: { label: 'Merged', cls: 'merged' },
 };
 
+// One column per task status: backlog / claimed / submitted / gating / merged / rejected.
 const COLUMNS = [
   {
     key: 'backlog',
@@ -45,20 +46,31 @@ const COLUMNS = [
     icon: '📋',
     match: (t) => t.status === 'backlog' || !STATUS_META[t.status],
     sort: (a, b) => (Number(a.points) || 0) - (Number(b.points) || 0) || a.id - b.id,
+    empty: 'All tasks are taken.',
   },
   {
-    key: 'active',
-    title: 'In Progress',
-    icon: '🛠️',
-    match: (t) => t.status === 'claimed' || t.status === 'rejected',
-    sort: (a, b) => (a.status === 'rejected' ? 0 : 1) - (b.status === 'rejected' ? 0 : 1) || a.id - b.id,
+    key: 'claimed',
+    title: 'Claimed',
+    icon: '✋',
+    match: (t) => t.status === 'claimed',
+    sort: (a, b) => (Number(a.claimedAt) || 0) - (Number(b.claimedAt) || 0) || a.id - b.id,
+    empty: 'No one is building right now.',
   },
   {
-    key: 'gate',
-    title: 'In Gate',
-    icon: '⚖️',
-    match: (t) => t.status === 'submitted' || t.status === 'gating',
+    key: 'submitted',
+    title: 'Submitted',
+    icon: '📤',
+    match: (t) => t.status === 'submitted',
     sort: (a, b) => subTime(b) - subTime(a),
+    empty: 'Nothing submitted yet.',
+  },
+  {
+    key: 'gating',
+    title: 'Gating',
+    icon: '⚖️',
+    match: (t) => t.status === 'gating',
+    sort: (a, b) => subTime(b) - subTime(a),
+    empty: 'Gate is quiet.',
   },
   {
     key: 'merged',
@@ -66,6 +78,15 @@ const COLUMNS = [
     icon: '🚀',
     match: (t) => t.status === 'merged',
     sort: (a, b) => mergedTime(b) - mergedTime(a),
+    empty: 'Nothing shipped yet — be the first!',
+  },
+  {
+    key: 'rejected',
+    title: 'Rejected',
+    icon: '⚠️',
+    match: (t) => t.status === 'rejected',
+    sort: (a, b) => subTime(b) - subTime(a),
+    empty: 'No rejections — clean run.',
   },
 ];
 
@@ -73,7 +94,7 @@ const $ = (id) => document.getElementById(id);
 const cam = (id) => id.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 
 const IDS = [
-  'bg-fx', 'fx-layer', 'confetti', 'toasts',
+  'bg-fx', 'fx-layer', 'confetti', 'toasts', 'reconnect-banner', 'reconnect-text',
   'timer-wrap', 'timer-ring', 'timer-num', 'timer-sub', 'sprint-no', 'phase-pill', 'phase-label',
   'phase-note', 'queue-chip', 'queue-text', 'conn', 'conn-text', 'sound-btn', 'identity',
   'teacher-panel', 'teacher-logout', 'goal-input', 'goal-decompose', 'goal-note', 'manual-add',
@@ -343,6 +364,12 @@ function setConn(stateName, text) {
   if (dom.connText) dom.connText.textContent = text;
 }
 
+function showReconnectBanner(on, text) {
+  if (dom.reconnectBanner) dom.reconnectBanner.hidden = !on;
+  if (on && text && dom.reconnectText) dom.reconnectText.textContent = text;
+  document.body.classList.toggle('ws-down', !!on);
+}
+
 function connectWS() {
   const token = (me && me.token) || teacherToken || '';
   const url = new URL('/ws', location.href);
@@ -370,7 +397,7 @@ function connectWS() {
     if (ws !== sock) return;
     reconnectAttempt = 0;
     setConn('live', 'Live');
-    document.body.classList.remove('ws-down');
+    showReconnectBanner(false);
     refreshState().catch(() => {});
   };
   sock.onmessage = (ev) => {
@@ -393,7 +420,9 @@ function scheduleReconnect() {
   const delay = Math.min(10000, 500 * Math.pow(2, Math.min(reconnectAttempt, 5))) + Math.floor(Math.random() * 250);
   reconnectAttempt += 1;
   setConn('reconnect', reconnectAttempt > 2 ? 'Offline — retrying…' : 'Reconnecting…');
-  document.body.classList.add('ws-down');
+  showReconnectBanner(true, reconnectAttempt > 2
+    ? 'Still offline — retrying to reach mission control…'
+    : 'Connection lost — reconnecting to mission control…');
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     connectWS();
@@ -894,23 +923,34 @@ function handleKickedSelf(name) {
 
 let timerCache = { num: '', sub: '', label: '', note: '' };
 
+/**
+ * The server snapshot always includes a computed `remainingMs` (even while the
+ * clock is running). A sprint is only genuinely paused when `endsAt` is null
+ * and a stored `remainingMs` exists. While running, tick locally from `endsAt`
+ * against the serverNow offset.
+ */
+function isPaused(sp) {
+  const s = sp || {};
+  return s.endsAt == null && s.remainingMs != null && Number.isFinite(Number(s.remainingMs));
+}
+
 function timerInfo(sp) {
   const s = sp || {};
   const phase = s.phase || 'lobby';
   const now = serverNow();
   const dur = Math.max(1, Number(s.durationSec) || 600) * 1000;
   const brk = Math.max(1, Number(s.breakSec) || 20) * 1000;
-  const fallbackTotal = phase === 'freeze' ? 20000 : phase === 'between' || phase === 'break' ? brk : dur;
+  const total = phase === 'freeze' ? 20000 : phase === 'between' || phase === 'break' ? brk : dur;
+  const hasEnds = s.endsAt != null && Number.isFinite(Number(s.endsAt));
+  const hasStored = s.remainingMs != null && Number.isFinite(Number(s.remainingMs));
   let remaining = null;
-  let total = fallbackTotal;
-  if (s.remainingMs != null && Number.isFinite(Number(s.remainingMs))) {
-    remaining = Math.max(0, Number(s.remainingMs));
-    total = phase === 'freeze' ? 20000 : phase === 'between' || phase === 'break' ? brk : dur;
-  } else if (s.endsAt && Number.isFinite(Number(s.endsAt))) {
+  let paused = false;
+  if (hasEnds) {
     remaining = Math.max(0, Number(s.endsAt) - now);
-    total = phase === 'freeze' ? 20000 : phase === 'between' || phase === 'break' ? brk : dur;
+  } else if (hasStored) {
+    remaining = Math.max(0, Number(s.remainingMs));
+    paused = phase === 'sprint' || phase === 'freeze' || phase === 'between' || phase === 'break';
   }
-  const paused = s.remainingMs != null && remaining != null;
   return { phase, remaining, total, paused };
 }
 
@@ -1044,7 +1084,12 @@ function updateBoardHeader() {
     break: `Break — ${open} open task${open === 1 ? '' : 's'} for next round`,
     lobby: `${open} open · ${merged} shipped`,
   };
-  if (dom.boardHint) dom.boardHint.textContent = hints[phase] || hints.lobby;
+  const my = myActiveTask(tasks);
+  if (dom.boardHint) {
+    dom.boardHint.textContent = my
+      ? `Your mission: #${my.id} ${my.title || ''} · ${STATUS_META[my.status] ? STATUS_META[my.status].label : my.status}${my.status === 'rejected' ? ' — fix & push again' : ''}`
+      : hints[phase] || hints.lobby;
+  }
 }
 
 function renderBoard() {
@@ -1084,12 +1129,7 @@ function renderBoard() {
       ),
       list.length
         ? h('div', { class: 'col-cards' }, list.map((t) => taskCard(t, active, phase)))
-        : h('div', {
-          class: 'col-empty',
-          text: col.key === 'merged' ? 'Nothing shipped yet — be the first!'
-            : col.key === 'gate' ? 'Gate is quiet.'
-              : col.key === 'active' ? 'No one is building right now.' : 'All tasks are taken.',
-        })
+        : h('div', { class: 'col-empty', text: col.empty || 'Empty.' })
     ));
   }
   dom.boardCols.replaceChildren(...cols);
@@ -1541,7 +1581,7 @@ function rollbackTarget() {
 function sprintNoteText(sp) {
   const parts = [
     `phase=${sp.phase || 'lobby'}`,
-    sp.remainingMs != null ? 'paused' : null,
+    sp.remainingMs != null && sp.endsAt == null ? 'paused' : null,
     `duration=${Number(sp.durationSec) || 0}s`,
     `break=${Number(sp.breakSec) || 0}s`,
     `aiReview=${sp.aiReview !== false ? 'on' : 'off'}`,
@@ -1554,7 +1594,7 @@ function sprintNoteText(sp) {
 function syncTeacherButtons() {
   const sp = (state && state.session && state.session.sprint) || {};
   const phase = sp.phase || 'lobby';
-  const paused = sp.remainingMs != null;
+  const paused = isPaused(sp);
   setDis(dom.actStart, phase === 'sprint' || phase === 'freeze' || phase === 'review');
   setDis(dom.actPause, paused || !(phase === 'sprint' || phase === 'freeze' || phase === 'between'));
   setDis(dom.actResume, !paused);

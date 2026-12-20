@@ -136,3 +136,21 @@ Or with no local tooling at all: click **Get AI helper** on the task card and th
 3. One student, one active task; one task, one owner.
 4. Every student action is a branch in the shared git repo — nothing is hidden in a private database.
 5. The live app is always the last build that passed every check; rollback is one click.
+
+## 7. Git transport: smart-HTTP protocol v0 only
+
+- The server speaks smart-HTTP through `git http-backend` CGI and pins **protocol v0**:
+  the client's `Git-Protocol` header is never forwarded, every server-side git process runs
+  with `protocol.version=0` (`GIT_CONFIG_COUNT/KEY_0/VALUE_0`) and `GIT_PROTOCOL=""`.
+- Why: v0's ref advertisement + capability list is what every git/flavour and every Windows
+  build (2.20 → 2.56) negotiates identically; v2 would require `ls-refs`/`fetch` command
+  handling through the CGI path with no benefit at classroom scale (one small repo).
+- Hooks are thin sh hooks that `exec` Node (`server/gate/pre-receive.mjs`):
+  `main` accepts only the gate's own push (`VC_GATE_PUSH=1`, set solely by
+  `server/merge-queue.js` and stripped from every HTTP push), task branches are
+  `task-<id>-<slug>` and writable only by the student holding that task, and every push is
+  capped at 64 changed files / 2 MB of changed content.
+- Deploys: `data/live/current.json` is the single pointer; `/live/` serves `index.html`
+  as `no-store` and versioned assets (`/live/<sha>/...` or `?v=<sha>`) as
+  `public, max-age=31536000, immutable` with gzip + ETag; deploy health-checks the built
+  output before switching the pointer and rolls main back if the deploy fails.

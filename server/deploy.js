@@ -2,9 +2,9 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import express from 'express';
 import { CONFIG } from './config.js';
 import { runBuild } from './sandbox.js';
+import { serveFile } from './gate/static.js';
 
 const HISTORY_KEEP = 5;
 const LIVE_DIRS_KEEP = 10;
@@ -36,31 +36,39 @@ function readJson(file, fallback) {
   }
 }
 
-let pointerCache = { key: '', value: null };
+// Pointer cache: current.json lives in memory; the file is only re-stat'ed when the
+// TTL expires (so hot /live/ requests do zero filesystem calls for the pointer).
+// Every in-process write (deploy/rollback) invalidates it immediately.
+const POINTER_TTL_MS = 500;
+let pointerCache = { key: '', value: null, checkedAt: 0 };
 
 function writeJsonAtomic(file, obj) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(obj, null, 2));
   fs.renameSync(tmp, file);
-  if (file === pointerPath()) pointerCache = { key: '', value: null };
+  if (file === pointerPath()) pointerCache = { key: '', value: null, checkedAt: 0 };
 }
 
-/** current.json is read on every /live request and snapshot — cache it, keyed by stat. */
 function readPointer() {
+  const now = Date.now();
+  if (pointerCache.checkedAt && now - pointerCache.checkedAt < POINTER_TTL_MS) return pointerCache.value;
   let key = '';
   try {
     const st = fs.statSync(pointerPath());
     key = `${st.mtimeMs}:${st.size}`;
   } catch {
-    pointerCache = { key: '', value: null };
+    pointerCache = { key: '', value: null, checkedAt: now };
     return null;
   }
-  if (pointerCache.key === key) return pointerCache.value;
+  if (pointerCache.key === key && pointerCache.value) {
+    pointerCache.checkedAt = now;
+    return pointerCache.value;
+  }
   const p = readJson(pointerPath(), null);
   let value = null;
   if (p && typeof p === 'object' && p.dir && fs.existsSync(path.join(p.dir, 'index.html'))) value = p;
-  pointerCache = { key, value };
+  pointerCache = { key, value, checkedAt: now };
   return value;
 }
 
@@ -89,40 +97,48 @@ function pushHistory(entry) {
 
 /**
  * Delete old live dirs beyond the newest LIVE_DIRS_KEEP, never touching the active
- * deploy or any dir still referenced by history. Runs asynchronously (fire and forget).
+ * deploy or any dir still referenced by history.
  */
-function pruneLiveDirs() {
-  setImmediate(async () => {
-    try {
-      const root = liveRoot();
-      const entries = await fsp.readdir(root, { withFileTypes: true });
-      const protect = new Set();
-      const cur = readPointer();
-      if (cur && cur.dir) protect.add(path.basename(cur.dir));
-      for (const h of listDeploys()) {
-        if (h && h.dir) protect.add(path.basename(h.dir));
-      }
-      const dirs = [];
-      for (const e of entries) {
-        if (!e.isDirectory()) continue;
-        if (!/^[0-9a-f]+-\d+$/i.test(e.name)) continue; // only deploy dirs (<sha8>-<ts>)
-        const full = path.join(root, e.name);
-        let mtimeMs = 0;
-        try {
-          mtimeMs = (await fsp.stat(full)).mtimeMs;
-        } catch {}
-        dirs.push({ name: e.name, full, mtimeMs });
-      }
-      dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
-      const keep = new Set(protect);
-      for (const d of dirs.slice(0, LIVE_DIRS_KEEP)) keep.add(d.name);
-      for (const d of dirs) {
-        if (keep.has(d.name)) continue;
-        try {
-          await fsp.rm(d.full, { recursive: true, force: true });
-        } catch {}
-      }
-    } catch {}
+export async function pruneLiveDirs() {
+  try {
+    const root = liveRoot();
+    const entries = await fsp.readdir(root, { withFileTypes: true });
+    const protect = new Set();
+    const cur = readPointer();
+    if (cur && cur.dir) protect.add(path.basename(cur.dir));
+    for (const h of listDeploys()) {
+      if (h && h.dir) protect.add(path.basename(h.dir));
+    }
+    const dirs = [];
+    for (const e of entries) {
+      if (!e.isDirectory()) continue;
+      if (!/^[0-9a-f]+-\d+$/i.test(e.name)) continue; // only deploy dirs (<sha8>-<ts>)
+      const full = path.join(root, e.name);
+      let mtimeMs = 0;
+      try {
+        mtimeMs = (await fsp.stat(full)).mtimeMs;
+      } catch {}
+      dirs.push({ name: e.name, full, mtimeMs });
+    }
+    dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const keep = new Set(protect);
+    for (const d of dirs.slice(0, LIVE_DIRS_KEEP)) keep.add(d.name);
+    for (const d of dirs) {
+      if (keep.has(d.name)) continue;
+      try {
+        await fsp.rm(d.full, { recursive: true, force: true });
+      } catch {}
+    }
+    return dirs.filter((d) => !keep.has(d.name)).length;
+  } catch {
+    return 0;
+  }
+}
+
+/** Prune in the background so deploys are never blocked by directory cleanup. */
+function schedulePrune() {
+  setImmediate(() => {
+    pruneLiveDirs().catch(() => {});
   });
 }
 
@@ -131,11 +147,15 @@ function verifyFeatureFiles(distDir) {
   try {
     const man = fs.readFileSync(path.join(distDir, 'manifest.js'), 'utf8');
     const names = [];
-    const re = /["']([A-Za-z0-9._-]+\.js)["']/g;
+    const re = /["']([^"'\n]+\.js)["']/g;
     let m;
     while ((m = re.exec(man)) !== null) {
-      if (!names.includes(m[1])) names.push(m[1]);
+      // Accept "clock.js", "./features/clock.js" and "features/clock.js" — compare by basename.
+      const name = path.posix.basename(String(m[1]).replace(/\\/g, '/'));
+      if (!name || name === 'main.js' || name === 'manifest.js') continue;
+      if (!names.includes(name)) names.push(name);
     }
+    if (!names.length) return { ok: false, error: 'manifest.js lists no features' };
     for (const name of names) {
       const f = path.join(distDir, 'features', name);
       const st = fs.existsSync(f) ? fs.statSync(f) : null;
@@ -193,7 +213,7 @@ export async function deploy(sha, worktreeDir) {
     const deployedAt = Date.now();
     writeJsonAtomic(pointerPath(), { sha, deployedAt, dir: distDir });
     pushHistory({ sha, dir: distDir, deployedAt });
-    pruneLiveDirs();
+    schedulePrune();
 
     return { ok: true, sha, distDir, error: null };
   } catch (e) {
@@ -223,76 +243,124 @@ export async function rollback(sha) {
   }
 }
 
-// One express.static middleware per deployed dir, reused across requests.
-const staticCache = new Map();
-function staticFor(dir) {
-  let mw = staticCache.get(dir);
-  if (!mw) {
-    if (staticCache.size > 12) staticCache.clear();
-    mw = express.static(dir, {
-      index: 'index.html',
-      etag: true,
-      lastModified: true,
-      fallthrough: true,
-      setHeaders(res) {
-        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-        res.setHeader('Pragma', 'no-cache');
-      },
-    });
-    staticCache.set(dir, mw);
-  }
-  return mw;
+function plainText(res, status, body) {
+  try {
+    res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(body);
+  } catch { /* ignore */ }
+}
+
+function sendFallbackHtml(res) {
+  try {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', Pragma: 'no-cache' });
+    res.end(FALLBACK_HTML);
+  } catch { /* ignore */ }
 }
 
 /**
- * Express handler for /live/* — reads the (cached) pointer so deploys show up
- * without restarting. Falls back to a built-in "not deployed yet" page.
+ * Express handler for /live/*.
+ *  - current.json pointer is cached in memory (TTL re-stat) so deploys appear without restart.
+ *  - index.html is always `Cache-Control: no-store` (fresh shell after every deploy).
+ *  - static assets are gzip-compressed when accepted, carry a content ETag (304 on
+ *    If-None-Match) and revalidate by default. Assets requested through a versioned URL
+ *    that matches the live sha (`/live/<sha>/main.js` or `/live/main.js?v=<sha>`) are
+ *    served `public, max-age=31536000, immutable`.
+ *  - Falls back to a built-in "not deployed yet" page.
  */
 export function serveLive(req, res) {
   const live = readPointer();
   if (!live) {
-    res.status(200);
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-    res.end(FALLBACK_HTML);
+    sendFallbackHtml(res);
+    return;
+  }
+
+  const method = String(req.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') {
+    res.setHeader('Allow', 'GET, HEAD');
+    plainText(res, 405, 'Method not allowed');
     return;
   }
 
   const dir = live.dir;
-  let rawUrl = req.url || '/';
+  const rootAbs = path.resolve(dir);
+  const rawUrl = req.url || '/';
   const qIdx = rawUrl.indexOf('?');
-  const query = qIdx >= 0 ? rawUrl.slice(qIdx) : '';
+  const query = qIdx >= 0 ? rawUrl.slice(qIdx + 1) : '';
   let pathname = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
   try { pathname = decodeURIComponent(pathname); } catch { /* keep raw */ }
   // Works whether mounted at /live or matched as /live/*.
   if (pathname === '/live' || pathname === '/live/') pathname = '/';
   else if (pathname.startsWith('/live/')) pathname = pathname.slice('/live'.length);
   if (!pathname.startsWith('/')) pathname = '/' + pathname;
+  if (pathname.includes('\0')) {
+    plainText(res, 400, 'Bad request');
+    return;
+  }
 
-  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-  res.setHeader('Pragma', 'no-cache');
+  const liveSha = String(live.sha || '');
+  const shaParam = (/(?:^|&)v=([^&]+)/.exec(query) || [])[1] || '';
+  const matchesLiveSha = (s) => {
+    if (!s || !liveSha) return false;
+    const v = String(s);
+    if (v.length < 4) return false;
+    return liveSha === v || liveSha.startsWith(v) || v.startsWith(liveSha);
+  };
 
-  const originalUrl = req.url;
-  req.url = pathname + query;
+  // Versioned asset path: /live/<sha>/<asset> — strip the sha prefix and mark immutable.
+  let immutable = false;
+  const segs = pathname.split('/').filter(Boolean);
+  if (segs.length >= 1 && matchesLiveSha(segs[0])) {
+    pathname = '/' + segs.slice(1).join('/');
+    immutable = true;
+  }
+  if (!immutable && shaParam && matchesLiveSha(shaParam)) immutable = true;
 
-  const mw = staticFor(dir);
-  mw(req, res, () => {
-    // SPA-ish fallback: extensionless paths get index.html, asset-looking paths 404.
-    const hasExt = /\.[a-z0-9]+$/i.test(pathname);
-    if (hasExt) {
-      req.url = originalUrl;
-      res.status(404);
-      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.end('Not found');
-      return;
+  // Resolve safely inside the deploy dir (no traversal).
+  let abs;
+  try {
+    abs = path.resolve(rootAbs, '.' + pathname);
+  } catch {
+    plainText(res, 400, 'Bad request');
+    return;
+  }
+  if (abs !== rootAbs && !abs.startsWith(rootAbs + path.sep)) {
+    plainText(res, 404, 'Not found');
+    return;
+  }
+
+  const indexAbs = path.join(rootAbs, 'index.html');
+  const serveIndex = () => {
+    if (!serveFile(req, res, indexAbs, { noStore: true })) plainText(res, 500, 'Failed to serve index.html');
+  };
+
+  if (pathname === '/' || pathname === '/index.html') {
+    serveIndex();
+    return;
+  }
+
+  let st = null;
+  try { st = fs.statSync(abs); } catch { st = null; }
+  if (st && st.isDirectory()) {
+    if (fs.existsSync(path.join(abs, 'index.html'))) {
+      if (!serveFile(req, res, path.join(abs, 'index.html'), { noStore: true })) plainText(res, 404, 'Not found');
+    } else {
+      plainText(res, 404, 'Not found');
     }
-    req.url = originalUrl;
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.sendFile(path.join(dir, 'index.html'), (err) => {
-      if (err && !res.headersSent) {
-        res.status(500);
-        res.end('Failed to serve index.html');
-      }
-    });
-  });
+    return;
+  }
+  if (st && st.isFile()) {
+    const isHtml = /\.html?$/i.test(abs);
+    const ok = isHtml
+      ? serveFile(req, res, abs, { noStore: true })
+      : serveFile(req, res, abs, { immutable, cacheControl: 'public, max-age=0, must-revalidate' });
+    if (!ok) plainText(res, 404, 'Not found');
+    return;
+  }
+
+  // Missing: SPA-ish fallback — extensionless paths get index.html, asset-looking paths 404.
+  if (/\.[a-z0-9]+$/i.test(pathname)) {
+    plainText(res, 404, 'Not found');
+    return;
+  }
+  serveIndex();
 }

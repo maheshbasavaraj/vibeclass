@@ -15,10 +15,16 @@ import {
   syntaxCheck,
   diffFiles,
   GATE_STEP_TIMEOUT_MS,
+  noteGateJob,
+  maybeRunGc,
 } from './sandbox.js';
 import { deploy } from './deploy.js';
 import { reviewSubmission } from './agents/tester-agent.js';
 import { logEvent } from './logger.js';
+
+// Env for the server's own pushes to the bare repo. The pre-receive hook accepts
+// updates to `main` only when this flag is present (HTTP pushes never carry it).
+const GATE_PUSH_ENV = { VC_GATE_PUSH: '1' };
 
 const MAX_FILES = 25;
 const MAX_BYTES = 300 * 1024;
@@ -80,13 +86,22 @@ export function normalizeGatePath(file) {
   return f;
 }
 
-function isForbidden(file, allowedFiles) {
+/** Any dotfile/dot-directory segment (.git, .github, .env, .gitignore, …) is never allowed. */
+function hasDotSegment(file) {
+  return String(file || '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .some((s) => s.length > 1 && s.startsWith('.') && s !== '..');
+}
+
+export function isForbidden(file, allowedFiles) {
   const raw = String(file || '').replace(/\\/g, '/');
   const f = normalizeGatePath(raw);
   if (!f) return true; // unsafe path: traversal, absolute, .git, NUL
   const base = path.posix.basename(f);
-  // .git anywhere, .env / .env.* anywhere, secrets — never allowed, even if a glob matches.
-  if (raw.split('/').includes('.git')) return true;
+  // Dotfiles and dot-directories (.git, .github, .env, .env.*, .gitignore …) — never allowed,
+  // even if a task glob would match them. Secrets never ship through the gate.
+  if (hasDotSegment(raw)) return true;
   if (base === '.env' || base.startsWith('.env.') || /\.(pem|key|p12|pfx)$/i.test(base)) return true;
   if (FORBIDDEN_PREFIXES.some((p) => f.startsWith(p))) return !allowedFiles.some((g) => globMatch(g, f));
   const forbidden = FORBIDDEN_EXACT.has(f);
@@ -95,9 +110,10 @@ function isForbidden(file, allowedFiles) {
   return !allowedFiles.some((g) => globMatch(g, f));
 }
 
-// ---------- queue (persistent, serial) ----------
+// ---------- queue (persistent, serial, FIFO, one pending job per student) ----------
 let jobs = []; // [{ key, submission, status: 'pending'|'running', enqueuedAt }]
 const queuedKeys = new Set();
+const recentlyDone = new Map(); // `${sha}|${branch}|${submissionId}` -> ts (dedupes repeated notifications)
 let activePump = null;
 
 function queueFilePath() {
@@ -158,6 +174,7 @@ async function failInterruptedJob(sub) {
 export async function initMergeQueue() {
   jobs = [];
   queuedKeys.clear();
+  recentlyDone.clear();
   activePump = null;
 
   const saved = readQueueFile();
@@ -188,10 +205,42 @@ export function getQueueJobs() {
   return jobs.map((j) => ({ key: j.key, status: j.status, enqueuedAt: j.enqueuedAt, sha: j.submission?.sha, branch: j.submission?.branch }));
 }
 
+function dedupeKey(submission) {
+  return `${submission.sha}|${submission.branch}|${submission.id ?? ''}`;
+}
+
+function pruneRecentlyDone(now = Date.now()) {
+  for (const [k, t] of recentlyDone) {
+    if (now - t > 5 * 60 * 1000) recentlyDone.delete(k);
+  }
+}
+
+/**
+ * Add a submission to the tail of the queue (FIFO).
+ * - the same sha+branch is never queued twice (already pending/running);
+ * - the same submission (sha+branch+id) is never processed twice within 5 minutes;
+ * - a task that is already merged is ignored;
+ * - fairness: a student has at most one pending job — a newer push replaces their older
+ *   pending one (the old submission is superseded in state anyway).
+ */
 export function enqueue(submission) {
   if (!submission || !submission.sha || !submission.branch) return false;
   const key = `${submission.sha}|${submission.branch}`;
   if (queuedKeys.has(key)) return false;
+  pruneRecentlyDone();
+  if (recentlyDone.has(dedupeKey(submission))) return false;
+  try {
+    const st = getState();
+    const task = (st.tasks || []).find((t) => t && t.branch === submission.branch);
+    if (task && task.status === 'merged') return false;
+  } catch { /* state not ready: let the gate decide */ }
+  if (submission.studentId) {
+    const idx = jobs.findIndex((j) => j.status === 'pending' && j.submission && j.submission.studentId === submission.studentId);
+    if (idx >= 0) {
+      const [old] = jobs.splice(idx, 1);
+      queuedKeys.delete(old.key);
+    }
+  }
   queuedKeys.add(key);
   jobs.push({ key, submission: { ...submission }, status: 'pending', enqueuedAt: Date.now() });
   persistQueue();
@@ -214,10 +263,15 @@ async function pump() {
       // processSubmission never throws ideally, but never let the pump die.
       try { logEvent('error', 'gate_unexpected', { error: String(e?.message || e).slice(0, 300) }); } catch {}
     } finally {
+      recentlyDone.set(dedupeKey(job.submission), Date.now());
+      pruneRecentlyDone();
       jobs.shift();
       queuedKeys.delete(job.key);
       persistQueue();
       await cleanupWorktree();
+      noteGateJob();
+      // Periodic git gc on the bare repo (fire and forget; never blocks the gate).
+      maybeRunGc().catch(() => {});
     }
   }
 }
@@ -250,7 +304,8 @@ async function cleanupWorktree() {
     await git(dir, ['reset', '--hard', 'HEAD'], 20000);
     const fetch = await git(dir, ['fetch', 'origin', '--prune'], 30000);
     if (fetch.ok) await git(dir, ['reset', '--hard', 'origin/main'], 20000);
-    await git(dir, ['clean', '-fd'], 20000);
+    // -x also drops ignored build output (dist/) so a stale build can never be deployed.
+    await git(dir, ['clean', '-fdx'], 20000);
   } catch {}
 }
 
@@ -272,8 +327,8 @@ function shortSha(s) {
   return String(s || '').slice(0, 7);
 }
 
-async function git(dir, args, timeoutMs = GATE_STEP_TIMEOUT_MS) {
-  return runCmd('git', args, { cwd: dir, timeoutMs });
+async function git(dir, args, timeoutMs = GATE_STEP_TIMEOUT_MS, env) {
+  return runCmd('git', args, { cwd: dir, timeoutMs, env });
 }
 
 function outOf(r, cap = 300) {
@@ -488,12 +543,26 @@ async function processSubmission(sub) {
     return;
   }
 
-  // ---- Step 3: merge branch into worktree at origin/main ----
+  // ---- Step 3: verify base is current main, then merge branch into worktree ----
   let mergedSha = null;
   let prevMainSha = null;
   const mergeStep = await timed('merge', async () => {
-    const prev = await git(worktreeDir, ['rev-parse', 'origin/main']);
-    prevMainSha = prev.ok ? prev.stdout.trim() : null;
+    // Item 33: never merge onto a stale base — HEAD, origin/main and the bare repo's main
+    // must all agree right before we merge.
+    const [headRef, baseRef, remoteRef] = await Promise.all([
+      git(worktreeDir, ['rev-parse', '--verify', 'HEAD']),
+      git(worktreeDir, ['rev-parse', '--verify', 'origin/main']),
+      git(worktreeDir, ['ls-remote', toGitPath(CONFIG.repoDir), 'refs/heads/main'], 30000),
+    ]);
+    const prev = baseRef.ok ? baseRef.stdout.trim() : '';
+    prevMainSha = prev || null;
+    const headSha = headRef.ok ? headRef.stdout.trim() : '';
+    const remoteSha = remoteRef.ok ? String(remoteRef.stdout || '').trim().split(/\s+/)[0] : '';
+    if (!prev || !headSha) return { ok: false, detail: 'worktree has no base commit — push again to re-submit' };
+    if (headSha !== prev) return { ok: false, detail: 'worktree is not at origin/main before merge — push again to re-submit' };
+    if (remoteSha && remoteSha !== prev) {
+      return { ok: false, detail: `main moved while gating (worktree ${shortSha(prev)} vs main ${shortSha(remoteSha)}) — push again to re-submit` };
+    }
 
     const m = await git(worktreeDir, ['merge', '--no-ff', '--no-edit', 'FETCH_HEAD'], 60000);
     const unmerged = await git(worktreeDir, ['ls-files', '-u']);
@@ -604,17 +673,23 @@ async function processSubmission(sub) {
 
   // ---- Step 6: push merged HEAD to bare repo main (retry once after re-fetch) ----
   const push = await (async () => {
-    const attemptPush = async () => {
-      const p = await git(worktreeDir, ['push', toGitPath(CONFIG.repoDir), 'HEAD:main'], 60000);
-      return p;
-    };
+    const attemptPush = async () => git(worktreeDir, ['push', toGitPath(CONFIG.repoDir), 'HEAD:main'], 60000, GATE_PUSH_ENV);
     let p = await attemptPush();
     if (p.ok) return { ok: true, detail: 'pushed to main' };
-    // Retry once: re-fetch main, re-merge our branch (no-op if already based), push again.
-    await git(worktreeDir, ['fetch', 'origin', '--prune'], 60000);
-    const again = await git(worktreeDir, ['merge', '--no-ff', '--no-edit', 'FETCH_HEAD'], 60000);
-    if (again.ok) p = await attemptPush();
-    if (p.ok) return { ok: true, detail: 'pushed to main (retry)' };
+    // Retry once: main moved underneath us — fetch the latest main, merge it into our
+    // merge commit (same content tree, no new conflicts expected), and push again.
+    await git(worktreeDir, ['fetch', 'origin', '+refs/heads/main:refs/remotes/origin/main'], 60000);
+    const again = await git(worktreeDir, ['merge', '--no-ff', '--no-edit', 'origin/main'], 60000);
+    if (!again.ok) {
+      await git(worktreeDir, ['merge', '--abort']);
+      return { ok: false, detail: "main moved while gating and could not be merged cleanly: rebase on origin/main (`git pull --rebase origin main`) and push again" };
+    }
+    p = await attemptPush();
+    if (p.ok) {
+      const head = await git(worktreeDir, ['rev-parse', 'HEAD']);
+      if (head.ok && head.stdout.trim()) mergedSha = head.stdout.trim();
+      return { ok: true, detail: 'pushed to main (retry after refreshing main)' };
+    }
     return { ok: false, detail: `push to main failed: ${outOf(p)}` };
   })();
 
@@ -641,9 +716,9 @@ async function processSubmission(sub) {
     }
     if (d.ok) return { ok: true, detail: `deployed ${shortSha(mergedSha)}` };
 
-    // Roll main back to the previous sha.
+    // Roll main back to the previous sha (server-side push: allowed by the hook via VC_GATE_PUSH).
     if (prevMainSha) {
-      await git(worktreeDir, ['push', '--force', toGitPath(CONFIG.repoDir), `${prevMainSha}:main`], 60000);
+      await git(worktreeDir, ['push', '--force', toGitPath(CONFIG.repoDir), `${prevMainSha}:main`], 60000, GATE_PUSH_ENV);
     }
     return { ok: false, detail: `deploy failed: ${String(d.error || 'unknown error').slice(0, 200)}` };
   });

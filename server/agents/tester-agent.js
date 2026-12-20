@@ -92,7 +92,7 @@ function diffStatLines(args) {
  * Build the user prompt with acceptance criteria + diff stat, capped to PROMPT_LIMIT
  * chars in total (the diff gets whatever budget is left after the fixed sections).
  */
-function buildUserPrompt(args) {
+export function buildUserPrompt(args) {
   const { task, diff, changedFiles, buildOut, testOut, attempt } = args;
   const acceptance = Array.isArray(task?.acceptance) ? task.acceptance : [];
   const allowed = Array.isArray(task?.allowedFiles) ? task.allowedFiles : [];
@@ -135,7 +135,10 @@ function buildUserPrompt(args) {
   const diffBody = cut(diff, Math.max(0, Math.min(DIFF_LIMIT, budget)));
 
   let prompt = `${head}${diffHeader}${diffBody}${tailSection}`;
-  if (prompt.length > PROMPT_LIMIT) prompt = `${prompt.slice(0, PROMPT_LIMIT)}\n… [prompt truncated]`;
+  if (prompt.length > PROMPT_LIMIT) {
+    const marker = '\n… [prompt truncated]';
+    prompt = prompt.slice(0, Math.max(0, PROMPT_LIMIT - marker.length)) + marker;
+  }
   return prompt;
 }
 

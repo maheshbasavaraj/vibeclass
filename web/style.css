@@ -226,6 +226,43 @@ body.ws-down .cockpit {
   filter: saturate(0.82);
 }
 
+/* Reconnect banner — slides in at the top while the WebSocket is down */
+#reconnect-banner {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 140;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  max-width: calc(100vw - 24px);
+  padding: 9px 16px;
+  border-radius: 999px;
+  border: 1px solid rgba(250, 204, 21, 0.55);
+  background: linear-gradient(135deg, rgba(66, 42, 8, 0.96), rgba(45, 20, 32, 0.96));
+  color: #fef3c7;
+  font-size: 12.5px;
+  font-weight: 750;
+  letter-spacing: 0.01em;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(250, 204, 21, 0.12) inset;
+  animation: banner-in 0.24s cubic-bezier(0.2, 0.7, 0.3, 1);
+  pointer-events: none;
+}
+.reconnect-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: var(--warn);
+  box-shadow: 0 0 10px rgba(250, 204, 21, 0.8);
+  animation: pulse-soft 1.1s ease-in-out infinite;
+}
+@keyframes banner-in {
+  from { opacity: 0; transform: translate(-50%, -12px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+
 /* ---------- 4. Topbar --------------------------------------------------- */
 
 .topbar {
@@ -1205,9 +1242,11 @@ select.input {
   background: rgba(8, 10, 22, 0.52);
 }
 .board-col.col-backlog { --col: #8b93ff; }
-.board-col.col-active { --col: var(--accent-2); }
-.board-col.col-gate { --col: var(--warn); }
+.board-col.col-claimed { --col: var(--accent-2); }
+.board-col.col-submitted { --col: var(--warn); }
+.board-col.col-gating { --col: #c084fc; }
 .board-col.col-merged { --col: var(--good); }
+.board-col.col-rejected { --col: var(--bad); }
 
 .col-head {
   display: flex;

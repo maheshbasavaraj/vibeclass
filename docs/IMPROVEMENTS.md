@@ -32,21 +32,21 @@ Generated after the first verified end-to-end run (claim → implement → submi
 
 ## G — Git & gate pipeline (26-40)
 
-- [ ] 26. Force smart-HTTP protocol v0 (done — keep) and note it in SYNC docs.
-- [ ] 27. Handle receive-pack failures: always respond and drain queue even when git child exits non-zero.
-- [ ] 28. Reject pushes to main from students (pre-receive hook) with clear message.
-- [ ] 29. Reject pushes to branches not matching task-<id>-<slug> for that student's claimed task.
-- [ ] 30. Enforce max commit size (files <= 64, total <= 2MB) in the pre-receive hook.
-- [ ] 31. Gate scope check: normalize paths, block path traversal and dotfiles (.git, .env).
-- [ ] 32. Gate build/test timeout per step (30s) and kill runaway child processes.
-- [ ] 33. Gate: verify worktree base == current main before merge; rebase or reject with clear reason.
-- [ ] 34. Gate: run on fresh worktree (already) + remove worktree on all exit paths.
-- [ ] 35. Reviewer: heuristic fallback summary (changed files, tests ok) when LLM disabled.
-- [ ] 36. Reviewer LLM prompt: include task acceptance criteria and diff stat, cap prompt to 12k chars.
-- [ ] 37. LLM provider chain: try fast tier -> main tier -> hermes CLI -> heuristic, record which was used.
-- [ ] 38. Deploy: health-check new dist (index.html+manifest.js+feature files) before switching pointer (done — verify).
-- [ ] 39. Deploy rollback on health failure + expose /api/live/history.
-- [ ] 40. Queue fairness: FIFO with per-student one at a time; dedupe repeated submissions of same sha.
+- [x] 26. Force smart-HTTP protocol v0 (done — keep) and note it in SYNC docs.
+- [x] 27. Handle receive-pack failures: always respond and drain queue even when git child exits non-zero.
+- [x] 28. Reject pushes to main from students (pre-receive hook) with clear message.
+- [x] 29. Reject pushes to branches not matching task-<id>-<slug> for that student's claimed task.
+- [x] 30. Enforce max commit size (files <= 64, total <= 2MB) in the pre-receive hook.
+- [x] 31. Gate scope check: normalize paths, block path traversal and dotfiles (.git, .env).
+- [x] 32. Gate build/test timeout per step (30s) and kill runaway child processes.
+- [x] 33. Gate: verify worktree base == current main before merge; rebase or reject with clear reason.
+- [x] 34. Gate: run on fresh worktree (already) + remove worktree on all exit paths.
+- [x] 35. Reviewer: heuristic fallback summary (changed files, tests ok) when LLM disabled.
+- [x] 36. Reviewer LLM prompt: include task acceptance criteria and diff stat, cap prompt to 12k chars.
+- [x] 37. LLM provider chain: try fast tier -> main tier -> hermes CLI -> heuristic, record which was used.
+- [x] 38. Deploy: health-check new dist (index.html+manifest.js+feature files) before switching pointer (done — verify).
+- [x] 39. Deploy rollback on health failure + expose /api/live/history.
+- [x] 40. Queue fairness: FIFO with per-student one at a time; dedupe repeated submissions of same sha.
 
 ## S — Sprint + manager review (41-48)
 
@@ -61,39 +61,39 @@ Generated after the first verified end-to-end run (claim → implement → submi
 
 ## D — Dashboard & fun UX (49-65)
 
-- [ ] 49. Implement web/app.js: connect /api/state + WS, render everything in index.html.
-- [ ] 50. Implement web/style.css: full dark arcade theme matching index.html classes.
-- [ ] 51. Join overlay: name form, POST /api/join, show clone command + copy button.
-- [ ] 52. Student view: my task card, claim/release buttons, TASK brief modal, submit instructions.
-- [ ] 53. Task board columns (backlog/claimed/submitted/gating/merged/rejected) with points + owner chips.
-- [ ] 54. Leaderboard with rank, points, merged count, active task, you-highlight.
-- [ ] 55. Live preview iframe with sha badge, reload on merge, open-in-tab.
-- [ ] 56. Activity feed (last 40 events) with levels/time.
-- [ ] 57. Sprint ring timer driven by serverNow offset, phase colors.
-- [ ] 58. Toasts for WS toast events + sound blips + confetti on merge.
-- [ ] 59. Teacher control deck: PIN modal, goal decompose, manual task add, start/pause/resume/extend/end/review/rollback/reset.
-- [ ] 60. Teacher: config duration/aiReview/autoNext; students list with kick.
-- [ ] 61. Command modal with per-task git/vibe instructions + copy-all.
-- [ ] 62. Reconnect banner + full state refetch after WS reconnect.
-- [ ] 63. Accessibility: aria-live on toasts, focus trap modals, prefers-reduced-motion disables confetti.
-- [ ] 64. Sound toggle persisted in localStorage.
-- [ ] 65. Responsive layout for projector 1280px+ and laptop 1024px.
+- [x] 49. Implement web/app.js: connect /api/state + WS, render everything in index.html.
+- [x] 50. Implement web/style.css: full dark arcade theme matching index.html classes.
+- [x] 51. Join overlay: name form, POST /api/join, show clone command + copy button.
+- [x] 52. Student view: my task card, claim/release buttons, TASK brief modal, submit instructions.
+- [x] 53. Task board columns (backlog/claimed/submitted/gating/merged/rejected) with points + owner chips.
+- [x] 54. Leaderboard with rank, points, merged count, active task, you-highlight.
+- [x] 55. Live preview iframe with sha badge, reload on merge, open-in-tab.
+- [x] 56. Activity feed (last 40 events) with levels/time.
+- [x] 57. Sprint ring timer driven by serverNow offset, phase colors.
+- [x] 58. Toasts for WS toast events + sound blips + confetti on merge.
+- [x] 59. Teacher control deck: PIN modal, goal decompose, manual task add, start/pause/resume/extend/end/review/rollback/reset.
+- [x] 60. Teacher: config duration/aiReview/autoNext; students list with kick.
+- [x] 61. Command modal with per-task git/vibe instructions + copy-all.
+- [x] 62. Reconnect banner + full state refetch after WS reconnect.
+- [x] 63. Accessibility: aria-live on toasts, focus trap modals, prefers-reduced-motion disables confetti.
+- [x] 64. Sound toggle persisted in localStorage.
+- [x] 65. Responsive layout for projector 1280px+ and laptop 1024px.
 
 ## C — Student CLI + template (66-78)
 
 - [ ] 66. Add template/AGENTS.md (currently referenced by TASK.md but missing).
-- [ ] 67. vibe.mjs: `whoami` command (student id, points, active task).
-- [ ] 68. vibe.mjs: `release` command to give back the claimed task.
-- [ ] 69. vibe.mjs: `submit --dry-run` runs build+tests+scope locally before push.
-- [ ] 70. vibe.mjs: `submit` auto-runs build? No — warn if dist stale; run build+tests first.
-- [ ] 71. vibe.mjs: local scope pre-check against task.allowedFiles before committing.
-- [ ] 72. vibe.mjs: `status --json` machine-readable for agents.
-- [ ] 73. vibe.mjs: never call git without credential.helper= (done — keep).
-- [ ] 74. template main.js: per-feature error boundary (try/catch mount) so one broken feature never blanks app.
-- [ ] 75. template main.js: feature registry from manifest, deterministic order, mount/cleanup contract.
-- [ ] 76. template build: minify not needed; add sourcemap-free banner + manifest.json (done — verify).
-- [ ] 77. template test: add smoke test that manifest loads and each feature exports id/title/mount.
-- [ ] 78. template: .gitignore dist/ (students shouldn't commit build output).
+- [x] 67. vibe.mjs: `whoami` command (student id, points, active task).
+- [x] 68. vibe.mjs: `release` command to give back the claimed task.
+- [x] 69. vibe.mjs: `submit --dry-run` runs build+tests+scope locally before push.
+- [x] 70. vibe.mjs: `submit` auto-runs build? No — warn if dist stale; run build+tests first.
+- [x] 71. vibe.mjs: local scope pre-check against task.allowedFiles before committing.
+- [x] 72. vibe.mjs: `status --json` machine-readable for agents.
+- [x] 73. vibe.mjs: never call git without credential.helper= (done — keep).
+- [x] 74. template main.js: per-feature error boundary (try/catch mount) so one broken feature never blanks app.
+- [x] 75. template main.js: feature registry from manifest, deterministic order, mount/cleanup contract.
+- [x] 76. template build: minify not needed; add sourcemap-free banner + manifest.json (done — verify).
+- [x] 77. template test: add smoke test that manifest loads and each feature exports id/title/mount.
+- [x] 78. template: .gitignore dist/ (students shouldn't commit build output).
 
 ## O — Ops, docs, security (79-88)
 

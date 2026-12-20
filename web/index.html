@@ -19,6 +19,11 @@
   <canvas id="confetti" aria-hidden="true"></canvas>
   <!-- Toast stack -->
   <div id="toasts" aria-live="polite" aria-atomic="false"></div>
+  <!-- Reconnect banner (shown while the WebSocket is down) -->
+  <div id="reconnect-banner" role="status" aria-live="assertive" hidden>
+    <i class="reconnect-dot" aria-hidden="true"></i>
+    <span id="reconnect-text">Connection lost — reconnecting to mission control…</span>
+  </div>
 
   <!-- ============================================================
        COCKPIT

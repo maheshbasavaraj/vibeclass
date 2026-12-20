@@ -526,6 +526,11 @@ function buildSnapshotBase(st) {
     activity = JSON.parse(JSON.stringify(st.activity.slice(-80)));
   }
 
+  // Keep broadcasts compact: per-task history stays server-side (item 92).
+  for (const t of tasks) {
+    if (t && typeof t === 'object' && 'history' in t) delete t.history;
+  }
+
   return { session, students, leaderboard, tasks, activity };
 }
 
