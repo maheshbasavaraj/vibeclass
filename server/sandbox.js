@@ -130,10 +130,12 @@ export async function ensureQueueWorktree() {
   return run;
 }
 
-/** node scripts/build.mjs in dir, 60s timeout. */
-export async function runBuild(dir) {
-  const r = await runCmd(process.execPath, ['scripts/build.mjs'], { cwd: dir, timeoutMs: 60000 });
-  return { ok: r.ok, out: combined(r, 6000), ms: r.ms };
+export const GATE_STEP_TIMEOUT_MS = 30000;
+
+/** node scripts/build.mjs in dir, 30s timeout (child process tree is killed on timeout). */
+export async function runBuild(dir, timeoutMs = GATE_STEP_TIMEOUT_MS) {
+  const r = await runCmd(process.execPath, ['scripts/build.mjs'], { cwd: dir, timeoutMs });
+  return { ok: r.ok, out: combined(r, 6000), ms: r.ms, timedOut: !!r.timedOut };
 }
 
 // Discover test files under <dir>/test (Node 24 on Windows does not accept a bare
@@ -159,28 +161,29 @@ function collectTestFiles(dir) {
   return out.sort();
 }
 
-/** node --test on test/ files in dir, 90s timeout. */
-export async function runTests(dir) {
+/** node --test on test/ files in dir, 30s timeout (child process tree is killed on timeout). */
+export async function runTests(dir, timeoutMs = GATE_STEP_TIMEOUT_MS) {
   const files = collectTestFiles(dir);
   const args = files.length ? ['--test', ...files] : ['--test'];
-  const r = await runCmd(process.execPath, args, { cwd: dir, timeoutMs: 90000 });
-  return { ok: r.ok, out: combined(r, 6000), ms: r.ms };
+  const r = await runCmd(process.execPath, args, { cwd: dir, timeoutMs });
+  return { ok: r.ok, out: combined(r, 6000), ms: r.ms, timedOut: !!r.timedOut };
 }
 
-/** node --check on each .js/.mjs file (others skipped). */
+/** node --check on each .js/.mjs file (others skipped), in parallel. */
 export async function syntaxCheck(dir, files = []) {
   const jsFiles = (files || [])
     .map((f) => String(f).replace(/\\/g, '/'))
     .filter((f) => /\.(?:js|mjs|cjs)$/i.test(f));
   if (jsFiles.length === 0) return { ok: true, out: '' };
-  const failures = [];
-  for (const f of jsFiles) {
-    const r = await runCmd(process.execPath, ['--check', f], { cwd: dir, timeoutMs: 20000 });
-    if (!r.ok) {
+  const results = await Promise.all(
+    jsFiles.map(async (f) => {
+      const r = await runCmd(process.execPath, ['--check', f], { cwd: dir, timeoutMs: 20000 });
+      if (r.ok) return null;
       const msg = combined(r, 300).split('\n').slice(0, 3).join(' | ');
-      failures.push(`${f}: ${msg}`);
-    }
-  }
+      return `${f}: ${msg}`;
+    })
+  );
+  const failures = results.filter(Boolean);
   return { ok: failures.length === 0, out: failures.join('\n') };
 }
 

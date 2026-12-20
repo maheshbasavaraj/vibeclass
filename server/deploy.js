@@ -1,11 +1,13 @@
 // server/deploy.js — build a merged worktree into data/live/<sha8>-<ts>/ and serve it.
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import express from 'express';
 import { CONFIG } from './config.js';
 import { runBuild } from './sandbox.js';
 
 const HISTORY_KEEP = 5;
+const LIVE_DIRS_KEEP = 10;
 
 const FALLBACK_HTML = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -34,18 +36,32 @@ function readJson(file, fallback) {
   }
 }
 
+let pointerCache = { key: '', value: null };
+
 function writeJsonAtomic(file, obj) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(obj, null, 2));
   fs.renameSync(tmp, file);
+  if (file === pointerPath()) pointerCache = { key: '', value: null };
 }
 
+/** current.json is read on every /live request and snapshot — cache it, keyed by stat. */
 function readPointer() {
+  let key = '';
+  try {
+    const st = fs.statSync(pointerPath());
+    key = `${st.mtimeMs}:${st.size}`;
+  } catch {
+    pointerCache = { key: '', value: null };
+    return null;
+  }
+  if (pointerCache.key === key) return pointerCache.value;
   const p = readJson(pointerPath(), null);
-  if (!p || typeof p !== 'object' || !p.dir) return null;
-  if (!fs.existsSync(path.join(p.dir, 'index.html'))) return null;
-  return p;
+  let value = null;
+  if (p && typeof p === 'object' && p.dir && fs.existsSync(path.join(p.dir, 'index.html'))) value = p;
+  pointerCache = { key, value };
+  return value;
 }
 
 /** { sha, deployedAt, url } — null-ish fields when nothing is deployed. */
@@ -60,10 +76,75 @@ export function listDeploys() {
   return Array.isArray(h) ? h : [];
 }
 
+/** Current pointer + deploy history (for GET /api/live/history). */
+export function getLiveHistory() {
+  return { current: getLiveInfo(), history: listDeploys() };
+}
+
 function pushHistory(entry) {
   const hist = listDeploys().filter((e) => e && e.dir && e.dir !== entry.dir);
   hist.unshift(entry);
   writeJsonAtomic(historyPath(), hist.slice(0, HISTORY_KEEP));
+}
+
+/**
+ * Delete old live dirs beyond the newest LIVE_DIRS_KEEP, never touching the active
+ * deploy or any dir still referenced by history. Runs asynchronously (fire and forget).
+ */
+function pruneLiveDirs() {
+  setImmediate(async () => {
+    try {
+      const root = liveRoot();
+      const entries = await fsp.readdir(root, { withFileTypes: true });
+      const protect = new Set();
+      const cur = readPointer();
+      if (cur && cur.dir) protect.add(path.basename(cur.dir));
+      for (const h of listDeploys()) {
+        if (h && h.dir) protect.add(path.basename(h.dir));
+      }
+      const dirs = [];
+      for (const e of entries) {
+        if (!e.isDirectory()) continue;
+        if (!/^[0-9a-f]+-\d+$/i.test(e.name)) continue; // only deploy dirs (<sha8>-<ts>)
+        const full = path.join(root, e.name);
+        let mtimeMs = 0;
+        try {
+          mtimeMs = (await fsp.stat(full)).mtimeMs;
+        } catch {}
+        dirs.push({ name: e.name, full, mtimeMs });
+      }
+      dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      const keep = new Set(protect);
+      for (const d of dirs.slice(0, LIVE_DIRS_KEEP)) keep.add(d.name);
+      for (const d of dirs) {
+        if (keep.has(d.name)) continue;
+        try {
+          await fsp.rm(d.full, { recursive: true, force: true });
+        } catch {}
+      }
+    } catch {}
+  });
+}
+
+/** Feature files listed in dist/manifest.js must exist (non-empty) in the deployed dir. */
+function verifyFeatureFiles(distDir) {
+  try {
+    const man = fs.readFileSync(path.join(distDir, 'manifest.js'), 'utf8');
+    const names = [];
+    const re = /["']([A-Za-z0-9._-]+\.js)["']/g;
+    let m;
+    while ((m = re.exec(man)) !== null) {
+      if (!names.includes(m[1])) names.push(m[1]);
+    }
+    for (const name of names) {
+      const f = path.join(distDir, 'features', name);
+      const st = fs.existsSync(f) ? fs.statSync(f) : null;
+      if (!st || st.size === 0) return { ok: false, error: `feature file missing or empty: features/${name}` };
+    }
+    return { ok: true, error: null };
+  } catch (e) {
+    return { ok: false, error: `manifest check failed: ${String(e?.message || e).slice(0, 120)}` };
+  }
 }
 
 /**
@@ -92,7 +173,7 @@ export async function deploy(sha, worktreeDir) {
     if (fs.existsSync(distDir)) fs.rmSync(distDir, { recursive: true, force: true });
     fs.cpSync(distSrc, distDir, { recursive: true });
 
-    // Health checks on the copied output.
+    // Health checks on the copied output (index.html + manifest.js + every feature file).
     const idx = path.join(distDir, 'index.html');
     const man = path.join(distDir, 'manifest.js');
     if (!fs.existsSync(idx) || fs.statSync(idx).size === 0) {
@@ -103,10 +184,16 @@ export async function deploy(sha, worktreeDir) {
       fs.rmSync(distDir, { recursive: true, force: true });
       return { ok: false, sha, distDir: null, error: 'health check failed: dist/manifest.js missing or empty' };
     }
+    const features = verifyFeatureFiles(distDir);
+    if (!features.ok) {
+      fs.rmSync(distDir, { recursive: true, force: true });
+      return { ok: false, sha, distDir: null, error: `health check failed: ${features.error}` };
+    }
 
     const deployedAt = Date.now();
     writeJsonAtomic(pointerPath(), { sha, deployedAt, dir: distDir });
     pushHistory({ sha, dir: distDir, deployedAt });
+    pruneLiveDirs();
 
     return { ok: true, sha, distDir, error: null };
   } catch (e) {
@@ -141,7 +228,7 @@ const staticCache = new Map();
 function staticFor(dir) {
   let mw = staticCache.get(dir);
   if (!mw) {
-    if (staticCache.size > 24) staticCache.clear();
+    if (staticCache.size > 12) staticCache.clear();
     mw = express.static(dir, {
       index: 'index.html',
       etag: true,
@@ -158,8 +245,8 @@ function staticFor(dir) {
 }
 
 /**
- * Express handler for /live/* — reads the pointer on every request so deploys show
- * up without restarting. Falls back to a built-in "not deployed yet" page.
+ * Express handler for /live/* — reads the (cached) pointer so deploys show up
+ * without restarting. Falls back to a built-in "not deployed yet" page.
  */
 export function serveLive(req, res) {
   const live = readPointer();

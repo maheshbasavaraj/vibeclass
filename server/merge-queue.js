@@ -1,8 +1,10 @@
 // server/merge-queue.js — serial gate: validate student submission, merge to main, deploy.
+// Queue jobs are persisted to data/queue.json so a restart resumes pending work and
+// marks interrupted in-flight jobs as failed.
 import fs from 'node:fs';
 import path from 'node:path';
-import { CONFIG } from './config.js';
-import { getState, mutate, addActivity } from './state.js';
+import { CONFIG, toGitPath } from './config.js';
+import { getState, mutate, addActivity, transitionTask, addHistory } from './state.js';
 import { toast, broadcastState } from './events.js';
 import {
   ensureQueueWorktree,
@@ -12,13 +14,16 @@ import {
   runTests,
   syntaxCheck,
   diffFiles,
+  GATE_STEP_TIMEOUT_MS,
 } from './sandbox.js';
 import { deploy } from './deploy.js';
 import { reviewSubmission } from './agents/tester-agent.js';
+import { logEvent } from './logger.js';
 
 const MAX_FILES = 25;
 const MAX_BYTES = 300 * 1024;
-const FORBIDDEN_EXACT = new Set(['AGENTS.md', 'vibe.mjs', 'package.json', 'index.html', 'src/main.js']);
+const FORBIDDEN_EXACT = new Set(['AGENTS.md', 'vibe.mjs', 'package.json', 'package-lock.json', 'index.html', 'src/main.js']);
+const FORBIDDEN_PREFIXES = ['scripts/', '.git/', '.github/'];
 
 // ---------- glob matching (* and **, path-safe) ----------
 function globToRegExp(pattern) {
@@ -62,65 +67,191 @@ export function globMatch(pattern, filePath) {
   return re.test(f);
 }
 
+/** Normalize a repo-relative path from git output; returns '' when it is unsafe. */
+export function normalizeGatePath(file) {
+  let f = String(file == null ? '' : file).trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  while (f.startsWith('./')) f = f.slice(2);
+  if (!f) return '';
+  if (f.includes('\0')) return '';
+  if (f.startsWith('/') || /^[A-Za-z]:/.test(f)) return ''; // absolute / drive path
+  const segs = f.split('/');
+  if (segs.some((s) => s === '..' || s === '.')) return '';
+  if (segs[0] === '.git') return '';
+  return f;
+}
+
 function isForbidden(file, allowedFiles) {
-  const f = file.replace(/^\.\//, '');
-  if (f === '.git' || f.startsWith('.git/') || f.includes('/../') || f.startsWith('../')) return true;
-  const forbidden = FORBIDDEN_EXACT.has(f) || f.startsWith('scripts/');
+  const raw = String(file || '').replace(/\\/g, '/');
+  const f = normalizeGatePath(raw);
+  if (!f) return true; // unsafe path: traversal, absolute, .git, NUL
+  const base = path.posix.basename(f);
+  // .git anywhere, .env / .env.* anywhere, secrets — never allowed, even if a glob matches.
+  if (raw.split('/').includes('.git')) return true;
+  if (base === '.env' || base.startsWith('.env.') || /\.(pem|key|p12|pfx)$/i.test(base)) return true;
+  if (FORBIDDEN_PREFIXES.some((p) => f.startsWith(p))) return !allowedFiles.some((g) => globMatch(g, f));
+  const forbidden = FORBIDDEN_EXACT.has(f);
   if (!forbidden) return false;
   // Forbidden unless explicitly allowed by an allowedFiles glob.
   return !allowedFiles.some((g) => globMatch(g, f));
 }
 
-// ---------- queue ----------
-let chain = Promise.resolve();
-let waiting = 0;
-let processing = false;
+// ---------- queue (persistent, serial) ----------
+let jobs = []; // [{ key, submission, status: 'pending'|'running', enqueuedAt }]
 const queuedKeys = new Set();
+let activePump = null;
 
-export function initMergeQueue() {
-  // Serial chain is module state; nothing persistent to set up.
-  chain = Promise.resolve();
+function queueFilePath() {
+  return CONFIG.queueFile || path.join(CONFIG.dataDir, 'queue.json');
+}
+
+function persistQueue() {
+  try {
+    const file = queueFilePath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ updatedAt: Date.now(), jobs }, null, 2), 'utf8');
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try { logEvent('warn', 'queue_persist_failed', { error: String(e?.message || e).slice(0, 200) }); } catch {}
+  }
+}
+
+function readQueueFile() {
+  try {
+    const raw = fs.readFileSync(queueFilePath(), 'utf8');
+    const obj = JSON.parse(raw);
+    const list = Array.isArray(obj) ? obj : Array.isArray(obj?.jobs) ? obj.jobs : [];
+    return list.filter((j) => j && typeof j === 'object' && j.submission && j.submission.sha && j.submission.branch);
+  } catch {
+    return [];
+  }
+}
+
+/** Mark a job that was running when the server died/restarted as failed. */
+async function failInterruptedJob(sub) {
+  try {
+    await mutate((state) => {
+      const t = (state.tasks || []).find((x) => x && x.submission && x.submission.sha === sub.sha);
+      if (!t) return;
+      if (!['submitted', 'gating'].includes(t.status)) return;
+      if (t.submission && t.submission.verdict) return;
+      t.submission.verdict = 'rejected';
+      t.submission.reason = 'Gate restarted before finishing — push again to re-submit';
+      t.submission.checks = Array.isArray(t.submission.checks) ? t.submission.checks : [];
+      t.submission.checks.push({ name: 'gate', ok: false, ms: 0, detail: 'interrupted by server restart' });
+      if (!transitionTask(t, 'rejected', { event: 'rejected', text: 'Gate restarted mid-check; push again' }).ok) {
+        t.status = 'rejected';
+        addHistory(t, { event: 'rejected', text: 'Gate restarted mid-check; push again' });
+      }
+      addActivity(state, {
+        type: 'reject',
+        text: `"${t.title}" was interrupted by a server restart — push again`,
+        taskId: t.id,
+        level: 'warn',
+      });
+    });
+  } catch (e) {
+    try { logEvent('warn', 'queue_interrupted_fail', { error: String(e?.message || e).slice(0, 200) }); } catch {}
+  }
+}
+
+export async function initMergeQueue() {
+  jobs = [];
+  queuedKeys.clear();
+  activePump = null;
+
+  const saved = readQueueFile();
+  for (const j of saved) {
+    const key = String(j.key || `${j.submission.sha}|${j.submission.branch}`);
+    if (queuedKeys.has(key)) continue;
+    if (j.status === 'running') {
+      // In-flight when the process went down: mark failed, don't resume.
+      await failInterruptedJob(j.submission);
+      try { logEvent('warn', 'queue_resume', { action: 'marked_interrupted_job_failed', sha: j.submission.sha }); } catch {}
+      continue;
+    }
+    queuedKeys.add(key);
+    jobs.push({ key, submission: j.submission, status: 'pending', enqueuedAt: Number(j.enqueuedAt) || Date.now() });
+  }
+  persistQueue();
+  if (jobs.length) {
+    try { logEvent('info', 'queue_resume', { action: 'resumed_pending_jobs', count: jobs.length }); } catch {}
+    kick();
+  }
 }
 
 export function getQueueWorktree() {
   return getQueueDir();
 }
 
-export function enqueue(submission) {
-  if (!submission || !submission.sha || !submission.branch) return;
-  const key = `${submission.sha}|${submission.branch}`;
-  if (queuedKeys.has(key)) return;
-  queuedKeys.add(key);
-  waiting += 1;
+export function getQueueJobs() {
+  return jobs.map((j) => ({ key: j.key, status: j.status, enqueuedAt: j.enqueuedAt, sha: j.submission?.sha, branch: j.submission?.branch }));
+}
 
-  chain = chain
-    .then(async () => {
-      waiting = Math.max(0, waiting - 1);
-      processing = true;
-      try {
-        await processSubmission(submission);
-      } catch (e) {
-        // processSubmission never throws, but never let the chain die.
-        try { console.error('[merge-queue] unexpected:', e?.message || e); } catch { /* ignore */ }
-      } finally {
-        processing = false;
-        queuedKeys.delete(key);
-      }
-    })
-    .catch(() => {});
+export function enqueue(submission) {
+  if (!submission || !submission.sha || !submission.branch) return false;
+  const key = `${submission.sha}|${submission.branch}`;
+  if (queuedKeys.has(key)) return false;
+  queuedKeys.add(key);
+  jobs.push({ key, submission: { ...submission }, status: 'pending', enqueuedAt: Date.now() });
+  persistQueue();
+  kick();
+  return true;
 }
 
 export function queueDepth() {
-  return waiting + (processing ? 1 : 0);
+  return jobs.length;
+}
+
+async function pump() {
+  while (jobs.length) {
+    const job = jobs[0];
+    job.status = 'running';
+    persistQueue();
+    try {
+      await processSubmission(job.submission);
+    } catch (e) {
+      // processSubmission never throws ideally, but never let the pump die.
+      try { logEvent('error', 'gate_unexpected', { error: String(e?.message || e).slice(0, 300) }); } catch {}
+    } finally {
+      jobs.shift();
+      queuedKeys.delete(job.key);
+      persistQueue();
+      await cleanupWorktree();
+    }
+  }
+}
+
+function kick() {
+  if (activePump) return activePump;
+  activePump = pump()
+    .catch(() => {})
+    .finally(() => {
+      activePump = null;
+    });
+  return activePump;
 }
 
 export async function drain() {
-  // Await the current chain until nothing is waiting and nothing is processing.
+  // Await the current pump until nothing is waiting and nothing is running.
   for (let i = 0; i < 100000; i++) {
-    const snapshot = chain;
-    await snapshot.catch(() => {});
-    if (waiting === 0 && !processing) return;
+    const p = activePump;
+    if (p) await p.catch(() => {});
+    if (!activePump && jobs.length === 0) return;
   }
+}
+
+/** Leave the shared queue worktree clean at origin/main after every job (all exit paths). */
+async function cleanupWorktree() {
+  try {
+    const dir = getQueueDir();
+    if (!fs.existsSync(path.join(dir, '.git'))) return;
+    await git(dir, ['merge', '--abort'], 15000);
+    await git(dir, ['reset', '--hard', 'HEAD'], 20000);
+    const fetch = await git(dir, ['fetch', 'origin', '--prune'], 30000);
+    if (fetch.ok) await git(dir, ['reset', '--hard', 'origin/main'], 20000);
+    await git(dir, ['clean', '-fd'], 20000);
+  } catch {}
 }
 
 // ---------- helpers ----------
@@ -141,13 +272,31 @@ function shortSha(s) {
   return String(s || '').slice(0, 7);
 }
 
-async function git(dir, args, timeoutMs = 30000) {
+async function git(dir, args, timeoutMs = GATE_STEP_TIMEOUT_MS) {
   return runCmd('git', args, { cwd: dir, timeoutMs });
 }
 
 function outOf(r, cap = 300) {
   const t = [r.stderr, r.stdout].filter(Boolean).join('\n').trim();
   return t.length > cap ? t.slice(-cap) : t;
+}
+
+/** Move a task to `rejected` through the central state machine (with safe fallback). */
+function markRejected(t, text) {
+  const res = transitionTask(t, 'rejected');
+  if (!res.ok) {
+    t.status = 'rejected';
+  }
+  addHistory(t, { event: 'rejected', text: String(text || '').slice(0, 240) });
+}
+
+/** Move a task to `merged` through the central state machine (with safe fallback). */
+function markMerged(t, text) {
+  const res = transitionTask(t, 'merged');
+  if (!res.ok) {
+    t.status = 'merged';
+  }
+  addHistory(t, { event: 'merged', text: String(text || '').slice(0, 240) });
 }
 
 // ---------- rejection ----------
@@ -160,13 +309,11 @@ async function rejectSubmission(sub, checks, reason, extra = {}) {
     const t = findTask(state, sub.taskId);
     if (!t || !t.submission || t.submission.sha !== sub.sha) return;
     if (t.claimedBy !== sub.studentId) return;
-    t.status = 'rejected';
+    markRejected(t, reason);
     t.submission.verdict = 'rejected';
     t.submission.reason = reason;
     t.submission.checks = checks;
     if (extra.review) t.submission.review = extra.review;
-    t.history = Array.isArray(t.history) ? t.history : [];
-    t.history.push({ ts: Date.now(), event: 'rejected', text: reason.slice(0, 240) });
     const name = findStudent(state, sub.studentId)?.name || studentName;
     addActivity(state, {
       type: 'reject',
@@ -248,16 +395,28 @@ async function processSubmission(sub) {
     return;
   }
 
-  // ---- Step 2: fetch branch + scope check ----
+  // ---- Step 2: fetch branch + verify base is current main + scope check ----
   let files = [];
   let diff = '';
+  let diffStat = [];
   const scope = await timed('scope', async () => {
-    const fetch = await git(worktreeDir, ['fetch', 'origin', '--prune']);
+    const fetch = await git(worktreeDir, ['fetch', 'origin', '--prune'], 60000);
     if (!fetch.ok) return { ok: false, detail: `fetch failed: ${outOf(fetch)}` };
 
-    // Ensure base is origin/main even if a previous job left the worktree elsewhere.
-    const base = await git(worktreeDir, ['rev-parse', '--verify', 'origin/main']);
+    // Verify our origin/main matches the real main in the bare repo (re-fetch if not).
+    const remoteMain = await git(worktreeDir, ['ls-remote', toGitPath(CONFIG.repoDir), 'refs/heads/main'], 30000);
+    const remoteSha = remoteMain.ok ? String(remoteMain.stdout || '').trim().split(/\s+/)[0] : '';
+    let base = await git(worktreeDir, ['rev-parse', '--verify', 'origin/main']);
     if (!base.ok) return { ok: false, detail: 'origin/main missing' };
+    if (remoteSha && base.stdout.trim() !== remoteSha) {
+      const refetch = await git(worktreeDir, ['fetch', 'origin', '+refs/heads/main:refs/remotes/origin/main'], 60000);
+      if (!refetch.ok) return { ok: false, detail: `could not refresh main: ${outOf(refetch)}` };
+      base = await git(worktreeDir, ['rev-parse', '--verify', 'origin/main']);
+      if (!base.ok) return { ok: false, detail: 'origin/main missing after refresh' };
+      if (base.stdout.trim() !== remoteSha) {
+        return { ok: false, detail: 'main moved while gating — push again to re-submit' };
+      }
+    }
     const backToMain = await git(worktreeDir, ['reset', '--hard', 'origin/main']);
     if (!backToMain.ok) return { ok: false, detail: `reset failed: ${outOf(backToMain)}` };
     await git(worktreeDir, ['clean', '-fd']);
@@ -277,18 +436,20 @@ async function processSubmission(sub) {
     const d = await diffFiles(worktreeDir, 'origin/main', 'FETCH_HEAD');
     files = d.files.map((f) => f.path);
     diff = d.diff;
+    diffStat = d.files.map((f) => ({ path: f.path, added: f.added, deleted: f.deleted, status: f.status }));
     if (files.length === 0) return { ok: false, detail: 'no changes relative to main' };
     if (files.length > MAX_FILES) return { ok: false, detail: `too many files changed (${files.length} > max ${MAX_FILES})` };
 
     const violations = [];
     for (const f of files) {
-      const norm = f.replace(/\\/g, '/');
+      const norm = String(f).replace(/\\/g, '/');
       if (isForbidden(norm, allowedFiles)) {
-        violations.push(`forbidden file: ${norm}`);
+        const safe = normalizeGatePath(norm);
+        violations.push(safe ? `forbidden file: ${safe}` : `unsafe path: ${norm.slice(0, 80)}`);
         continue;
       }
       if (!allowedFiles.some((g) => globMatch(g, norm))) {
-        violations.push(`outside allowed files: ${norm}`);
+        violations.push(`outside allowed files: ${normalizeGatePath(norm)}`);
       }
     }
     if (violations.length) return { ok: false, detail: violations.slice(0, 6).join('; ') };
@@ -305,7 +466,7 @@ async function processSubmission(sub) {
       if (bins.length) return { ok: false, detail: `binary files not allowed: ${bins.slice(0, 4).join(', ')}` };
     }
 
-    const lsTree = await git(worktreeDir, ['ls-tree', '-l', 'FETCH_HEAD']);
+    const lsTree = await git(worktreeDir, ['ls-tree', '-r', '-l', 'FETCH_HEAD']);
     if (lsTree.ok) {
       const sizes = new Map();
       for (const line of lsTree.stdout.split(/\r?\n/)) {
@@ -313,7 +474,7 @@ async function processSubmission(sub) {
         if (m) sizes.set(m[2].replace(/\\/g, '/'), Number(m[1]) || 0);
       }
       let total = 0;
-      for (const f of files) total += sizes.get(f.replace(/\\/g, '/')) || 0;
+      for (const f of files) total += sizes.get(String(f).replace(/\\/g, '/')) || 0;
       if (total > MAX_BYTES) {
         return { ok: false, detail: `changes too large (${Math.round(total / 1024)}KB > ${Math.round(MAX_BYTES / 1024)}KB)` };
       }
@@ -356,7 +517,7 @@ async function processSubmission(sub) {
     return;
   }
 
-  // ---- Step 4a: syntax ----
+  // ---- Step 4a: syntax (parallel) ----
   const syntax = await timed('syntax', async () => {
     const r = await syntaxCheck(worktreeDir, files);
     return { ok: r.ok, detail: r.ok ? `checked ${files.filter((f) => /\.(js|mjs)$/i.test(f)).length} js file(s)` : r.out.slice(0, 300) };
@@ -366,31 +527,35 @@ async function processSubmission(sub) {
     return;
   }
 
-  // ---- Step 4b: build ----
+  // ---- Step 4b: build (30s timeout) ----
   let buildOut = '';
   const build = await timed('build', async () => {
-    const r = await runBuild(worktreeDir);
+    const r = await runBuild(worktreeDir, GATE_STEP_TIMEOUT_MS);
     buildOut = r.out || '';
-    return { ok: r.ok, detail: r.ok ? 'build ok' : `build failed: ${(r.out || '').slice(-300)}` };
+    const suffix = r.timedOut ? ' (timed out after 30s)' : '';
+    return { ok: r.ok, detail: r.ok ? 'build ok' : `build failed${suffix}: ${(r.out || '').slice(-300)}` };
   });
   if (!build.ok) {
     await rejectSubmission(sub, checks, `build failed: ${(buildOut || '').slice(-300)}`, { studentName });
     return;
   }
 
-  // ---- Step 4c: tests ----
+  // ---- Step 4c: tests (30s timeout) ----
   let testOut = '';
+  let testsOk = false;
   const tests = await timed('tests', async () => {
-    const r = await runTests(worktreeDir);
+    const r = await runTests(worktreeDir, GATE_STEP_TIMEOUT_MS);
     testOut = r.out || '';
-    return { ok: r.ok, detail: r.ok ? 'tests passed' : `tests failed: ${(r.out || '').slice(-300)}` };
+    testsOk = !!r.ok;
+    const suffix = r.timedOut ? ' (timed out after 30s)' : '';
+    return { ok: r.ok, detail: r.ok ? 'tests passed' : `tests failed${suffix}: ${(r.out || '').slice(-300)}` };
   });
   if (!tests.ok) {
     await rejectSubmission(sub, checks, `tests failed: ${(testOut || '').slice(-300)}`, { studentName });
     return;
   }
 
-  // ---- Step 5: AI review ----
+  // ---- Step 5: AI review (heuristic fallback inside reviewSubmission) ----
   let review = null;
   const aiReviewOn = !!getState()?.session?.sprint?.aiReview;
   if (aiReviewOn) {
@@ -400,18 +565,21 @@ async function processSubmission(sub) {
           task: taskSnapshot,
           diff,
           changedFiles: files,
+          diffStat,
           buildOut,
           testOut,
+          testsOk,
           attempt: current.attempt || 1,
         });
       } catch (e) {
         review = {
           decision: 'approve',
           confidence: 0.5,
-          summary: 'auto-approved (AI reviewer unavailable)',
+          summary: `auto-approved (heuristic: reviewer error — ${files.length} file(s) changed, tests passed)`,
           issues: [],
           suggestions: [],
           source: 'heuristic',
+          provider: 'heuristic',
         };
         void e;
       }
@@ -419,7 +587,7 @@ async function processSubmission(sub) {
       const blocking = review.decision === 'reject' && Number(review.confidence) >= 0.6 && blockers.length > 0;
       return {
         ok: !blocking,
-        detail: `${review.decision} (${Math.round((Number(review.confidence) || 0) * 100)}%, ${review.source}) — ${String(review.summary || '').slice(0, 200)}`,
+        detail: `${review.decision} (${Math.round((Number(review.confidence) || 0) * 100)}%, ${review.source || 'llm'}${review.provider ? `/${review.provider}` : ''}) — ${String(review.summary || '').slice(0, 200)}`,
         blocking,
         blockers,
       };
@@ -437,7 +605,7 @@ async function processSubmission(sub) {
   // ---- Step 6: push merged HEAD to bare repo main (retry once after re-fetch) ----
   const push = await (async () => {
     const attemptPush = async () => {
-      const p = await git(worktreeDir, ['push', CONFIG.repoDir, 'HEAD:main'], 60000);
+      const p = await git(worktreeDir, ['push', toGitPath(CONFIG.repoDir), 'HEAD:main'], 60000);
       return p;
     };
     let p = await attemptPush();
@@ -459,9 +627,6 @@ async function processSubmission(sub) {
     checks.push({ name: 'merge', ok: push.ok, ms: 0, detail: push.detail });
   }
   if (!push.ok) {
-    // Worktree now has the merge locally; reset so next job starts clean.
-    await git(worktreeDir, ['reset', '--hard', 'origin/main']);
-    await git(worktreeDir, ['clean', '-fd']);
     await rejectSubmission(sub, checks, push.detail, { studentName });
     return;
   }
@@ -478,11 +643,8 @@ async function processSubmission(sub) {
 
     // Roll main back to the previous sha.
     if (prevMainSha) {
-      await git(worktreeDir, ['push', '--force', CONFIG.repoDir, `${prevMainSha}:main`], 60000);
+      await git(worktreeDir, ['push', '--force', toGitPath(CONFIG.repoDir), `${prevMainSha}:main`], 60000);
     }
-    // Clear the locally merged state.
-    await git(worktreeDir, ['reset', '--hard', 'origin/main']);
-    await git(worktreeDir, ['clean', '-fd']);
     return { ok: false, detail: `deploy failed: ${String(d.error || 'unknown error').slice(0, 200)}` };
   });
   if (!deployStep.ok) {
@@ -496,14 +658,12 @@ async function processSubmission(sub) {
     const t = findTask(state, sub.taskId);
     if (!t || !t.submission || t.submission.sha !== sub.sha) return;
     if (t.claimedBy !== sub.studentId) return;
-    t.status = 'merged';
+    markMerged(t, `Merged ${shortSha(mergedSha)} and deployed`);
     t.mergedSha = mergedSha;
     t.submission.verdict = 'approved';
     t.submission.reason = null;
     t.submission.checks = checks;
     if (review) t.submission.review = review;
-    t.history = Array.isArray(t.history) ? t.history : [];
-    t.history.push({ ts: Date.now(), event: 'merged', text: `Merged ${shortSha(mergedSha)} and deployed` });
 
     const st = findStudent(state, sub.studentId);
     const name = st?.name || studentName;

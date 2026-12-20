@@ -1,5 +1,5 @@
 // VibeClass — sprint phase machine (lobby → sprint → freeze → review → between).
-import { getState, mutate, addActivity, slugify, makeTask } from './state.js';
+import { getState, mutate, addActivity, slugify, makeTask, transitionTask, addHistory } from './state.js';
 import { broadcastState, toast } from './events.js';
 
 let ticker = null;
@@ -44,6 +44,26 @@ export function initSprints() {
   ticker = setInterval(() => {
     tick().catch(() => {});
   }, 250);
+  if (ticker.unref) ticker.unref();
+}
+
+/** Stop the phase ticker (graceful shutdown). */
+export function stopSprints() {
+  try {
+    if (ticker) clearInterval(ticker);
+  } catch {}
+  ticker = null;
+}
+
+/** autoNext may only start a sprint when there is work to do or people to do it. */
+function canAutoStart(state) {
+  try {
+    const students = Object.keys(state.students || {}).length;
+    const backlog = (state.tasks || []).filter((t) => t && t.status === 'backlog').length;
+    return students > 0 || backlog > 0;
+  } catch {
+    return false;
+  }
 }
 
 async function tick() {
@@ -60,8 +80,15 @@ async function tick() {
   } else if (sp.phase === 'freeze' && sp.endsAt && now >= sp.endsAt) {
     await onFreezeEnd();
   } else if (sp.phase === 'between' && sp.endsAt && now >= sp.endsAt) {
-    if (sp.autoNext) {
-      await startSprint({ by: 'auto' });
+    if (sp.autoNext && canAutoStart(getState())) {
+      const r = await startSprint({ by: 'auto' });
+      if (!r.ok) {
+        // Could not start (e.g. review in progress): stop retrying every tick.
+        await mutate((state) => {
+          const s = state.session.sprint;
+          if (s.phase === 'between') s.endsAt = null;
+        }).catch(() => {});
+      }
     } else {
       await mutate((state) => {
         const s = state.session.sprint;
@@ -152,10 +179,12 @@ async function onFreezeEnd() {
       for (const task of state.tasks) {
         if (!task) continue;
         if (task.status === 'claimed' || task.status === 'rejected') {
-          task.status = 'backlog';
-          task.claimedBy = null;
-          task.claimedAt = null;
-          task.history.push({ ts: now, event: 'released', text: 'Released at freeze (not submitted)' });
+          if (!transitionTask(task, 'backlog').ok) {
+            task.status = 'backlog';
+            task.claimedBy = null;
+            task.claimedAt = null;
+          }
+          addHistory(task, { event: 'released', text: 'Released at freeze (not submitted)' });
         } else if (
           (task.status === 'submitted' || task.status === 'gating') &&
           task.submission &&
@@ -164,10 +193,12 @@ async function onFreezeEnd() {
           task.submission.verdict = 'rejected';
           task.submission.reason = 'submitted after sprint freeze — push again next sprint';
           if (!Array.isArray(task.submission.checks)) task.submission.checks = [];
-          task.status = 'backlog';
-          task.claimedBy = null;
-          task.claimedAt = null;
-          task.history.push({ ts: now, event: 'rejected', text: 'Submission dropped at freeze' });
+          if (!transitionTask(task, 'backlog').ok) {
+            task.status = 'backlog';
+            task.claimedBy = null;
+            task.claimedAt = null;
+          }
+          addHistory(task, { event: 'rejected', text: 'Submission dropped at freeze' });
           addActivity(state, {
             type: 'reject',
             text: `⏱️ "${task.title}" submission dropped at freeze`,
@@ -198,18 +229,22 @@ async function onFreezeEnd() {
       sp.phase = 'between';
       sp.startedAt = null;
       sp.remainingMs = null;
-      const brk = Math.max(0, Number(sp.breakSec) || 20) * 1000;
+      // breakSec = 0 legitimately skips the break (Number(0) || 20 would wrongly force 20s).
+      const rawBreak = Number(sp.breakSec);
+      const brk = Math.max(0, Number.isFinite(rawBreak) ? rawBreak : 20) * 1000;
       sp.endsAt = sp.autoNext ? Date.now() + brk : null;
       breakMs = brk;
       addActivity(state, {
         type: 'sprint',
         text: sp.autoNext
-          ? `✅ Sprint ${sp.number} complete — next sprint starts in ${Math.round(brk / 1000)}s`
+          ? brk === 0
+            ? `✅ Sprint ${sp.number} complete — next sprint starting now`
+            : `✅ Sprint ${sp.number} complete — next sprint starts in ${Math.round(brk / 1000)}s`
           : `✅ Sprint ${sp.number} complete — waiting for teacher to start the next sprint`,
         level: 'good',
       });
     });
-    toast('☕ Between sprints', 'info');
+    toast(breakMs === 0 ? '▶️ Next sprint starting' : '☕ Between sprints', 'info');
     broadcastState();
   } catch {
   } finally {
@@ -226,6 +261,9 @@ export async function startSprint({ by = 'teacher' } = {}) {
       }
       if (sp.phase === 'review') {
         return { ok: false, error: 'Manager review is in progress' };
+      }
+      if (by === 'auto' && !canAutoStart(state)) {
+        return { ok: false, error: 'No students and no backlog tasks — auto-start skipped' };
       }
       const now = Date.now();
       const durationMs = Math.max(10, Number(sp.durationSec) || 600) * 1000;
@@ -365,8 +403,9 @@ export async function runManagerReview() {
     }
     if (epoch !== sessionEpoch) return result;
 
+    const fallbackSummary = sprintNumber ? `Sprint ${sprintNumber} complete.` : 'Review complete.';
     const summary = {
-      summary: String(result.summary || ''),
+      summary: String(result.summary || '').trim() || fallbackSummary,
       kudos: Array.isArray(result.kudos) ? result.kudos : [],
       tips: Array.isArray(result.tips) ? result.tips : [],
       source: result.source || 'heuristic',
@@ -383,6 +422,7 @@ export async function runManagerReview() {
         if (epoch !== sessionEpoch) return;
         const sp = state.session.sprint;
         sp.reviewSummary = summary;
+        state.session.lastReview = summary;
         const existingSlugs = new Set(state.tasks.map((t) => slugify(t.title)));
         for (const t of candidateTasks) {
           if (existingSlugs.has(t.slug)) continue;
@@ -431,6 +471,7 @@ export async function resetSession() {
       sp.remainingMs = null;
       sp.reviewSummary = null;
       sp.health = null;
+      state.session.lastReview = null;
       addActivity(state, { type: 'system', text: '🔄 Session reset by teacher', level: 'info' });
     });
     toast('🔄 Session reset', 'info');

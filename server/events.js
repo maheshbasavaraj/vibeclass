@@ -1,4 +1,4 @@
-// VibeClass — WebSocket fanout + throttled state broadcasting.
+// VibeClass — WebSocket fanout + throttled/coalesced state broadcasting.
 import { WebSocketServer, WebSocket } from 'ws';
 import { getState, publicSnapshot } from './state.js';
 import { findStudentByToken } from './auth.js';
@@ -7,6 +7,12 @@ let wss = null;
 let stateTimer = null;
 let heartbeat = null;
 const roles = new Map(); // ws -> { role: 'student'|'teacher'|'spectator', studentId, name }
+
+const HEARTBEAT_MS = 25000;
+const MIN_BROADCAST_INTERVAL_MS = 100; // ≤ 10 Hz
+
+let lastFlushAt = 0;
+let lastStateSig = '';
 
 export function attachWs(server) {
   if (!server || typeof server.on !== 'function') return;
@@ -42,12 +48,47 @@ export function attachWs(server) {
       if (!wss) return;
       for (const ws of wss.clients) {
         try {
-          if (ws.readyState === WebSocket.OPEN) ws.ping();
-        } catch {}
+          if (ws.readyState !== WebSocket.OPEN) continue;
+          if (ws.isAlive === false) {
+            // Missed the previous ping → peer is dead; free the socket.
+            roles.delete(ws);
+            try { ws.terminate(); } catch {}
+            continue;
+          }
+          ws.isAlive = false;
+          ws.ping();
+        } catch {
+          roles.delete(ws);
+          try { ws.terminate(); } catch {}
+        }
       }
-    }, 25000);
+    }, HEARTBEAT_MS);
     if (heartbeat.unref) heartbeat.unref();
   }
+}
+
+/** Stop the heartbeat and close every socket (graceful shutdown). */
+export function closeWs() {
+  try {
+    if (heartbeat) clearInterval(heartbeat);
+    heartbeat = null;
+  } catch {}
+  try {
+    if (stateTimer) clearTimeout(stateTimer);
+    stateTimer = null;
+  } catch {}
+  try {
+    if (wss) {
+      for (const ws of wss.clients) {
+        try { ws.terminate(); } catch {}
+      }
+      try { wss.close(); } catch {}
+    }
+  } catch {}
+  try {
+    roles.clear();
+  } catch {}
+  wss = null;
 }
 
 function resolveRole(token) {
@@ -64,9 +105,16 @@ function resolveRole(token) {
   return spectator;
 }
 
+function dropSocket(ws) {
+  try { roles.delete(ws); } catch {}
+  try { ws.terminate(); } catch {}
+}
+
 function handleConnection(ws, req, info) {
   roles.set(ws, info || { role: 'spectator', studentId: null, name: null });
-  ws.on('error', () => {});
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+  ws.on('error', () => { dropSocket(ws); });
   ws.on('close', () => { roles.delete(ws); });
   ws.on('message', (raw) => {
     // Never crash on bad frames.
@@ -110,18 +158,52 @@ export function broadcast(type, data) {
   for (const ws of wss.clients) {
     try {
       if (ws.readyState === WebSocket.OPEN) ws.send(payload);
-    } catch {}
+    } catch {
+      dropSocket(ws);
+    }
   }
 }
 
+/** Stable signature of a snapshot: ignores the ticking serverNow/remainingMs. */
+function stateSignature(snap) {
+  try {
+    const sprint = { ...(snap.session?.sprint || {}) };
+    if (sprint.endsAt) sprint.remainingMs = null; // computed from endsAt/now on the client
+    return JSON.stringify({
+      session: { ...(snap.session || {}), sprint },
+      students: snap.students,
+      tasks: snap.tasks,
+      leaderboard: snap.leaderboard,
+      activity: snap.activity,
+      live: snap.live,
+      queue: snap.queue,
+    });
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Coalesced broadcast of the public state snapshot:
+ * at most one flush per 100ms (≤10 Hz), trailing edge always flushes the latest
+ * state, and identical snapshots (nothing changed) are skipped.
+ */
 export function broadcastState() {
-  if (stateTimer) return; // throttle: trailing timer flushes the latest snapshot
+  if (!wss) return;
+  if (stateTimer) return; // a flush is already scheduled and will pick up the latest state
+  const wait = Math.max(0, MIN_BROADCAST_INTERVAL_MS - (Date.now() - lastFlushAt));
   stateTimer = setTimeout(() => {
     stateTimer = null;
+    lastFlushAt = Date.now();
     try {
-      broadcast('state', publicSnapshot());
+      if (!wss || wss.clients.size === 0) return;
+      const snap = publicSnapshot();
+      const sig = stateSignature(snap);
+      if (sig && sig === lastStateSig) return; // skip identical snapshot
+      lastStateSig = sig;
+      broadcast('state', snap);
     } catch {}
-  }, 80);
+  }, wait);
   if (stateTimer.unref) stateTimer.unref();
 }
 

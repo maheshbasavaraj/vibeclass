@@ -6,7 +6,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const rootDir = path.resolve(__dirname, '..');
-const dataDir = path.join(rootDir, 'data');
+// Data dir is overridable (tests / multiple instances): VC_DATA_DIR (or VIBECLASS_DATA_DIR).
+const envDataDir = String(process.env.VC_DATA_DIR || process.env.VIBECLASS_DATA_DIR || '').trim();
+const dataDir = envDataDir ? path.resolve(envDataDir) : path.join(rootDir, 'data');
 const port = Number(process.env.PORT) || 4321;
 const host = process.env.HOST || '0.0.0.0';
 
@@ -24,11 +26,13 @@ export const CONFIG = {
   liveRoot: path.join(dataDir, 'live'),
   workDir: path.join(dataDir, 'work'),
   stateFile: path.join(dataDir, 'state.json'),
+  queueFile: path.join(dataDir, 'queue.json'),
   port,
   host,
   publicUrl: process.env.PUBLIC_URL || `http://localhost:${port}`,
-  teacherPin: process.env.TEACHER_PIN || null, // env override; otherwise state.session.teacherPin
+  teacherPin: process.env.TEACHER_PIN ? String(process.env.TEACHER_PIN).trim() : null, // env override; otherwise state.session.teacherPin
   sprintDurationSec: envNum('SPRINT_SEC', 600),
+  maxStudents: envNum('VC_MAX_STUDENTS', 80),
   llm: {
     baseUrl: process.env.LLM_BASE_URL || '',
     apiKey: process.env.LLM_API_KEY || '',

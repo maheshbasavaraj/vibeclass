@@ -5,7 +5,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { CONFIG, toGitPath } from './config.js';
-import { getState, mutate, addActivity, publicSnapshot, makeTask, slugify } from './state.js';
+import {
+  getState,
+  mutate,
+  addActivity,
+  publicSnapshot,
+  makeTask,
+  slugify,
+  transitionTask,
+  addHistory,
+} from './state.js';
 import { toast } from './events.js';
 import {
   createStudent,
@@ -13,8 +22,13 @@ import {
   getTeacherToken,
   isTeacher,
   studentTokenFromReq,
+  sanitizeName,
+  NAME_MIN,
+  NAME_MAX,
 } from './auth.js';
 import { handleGit, setSubmissionHandler, notifyBranchPush } from './git-server.js';
+import { takeToken } from './ratelimit.js';
+import { logRequest, safePath, logEvent } from './logger.js';
 import {
   startSprint,
   pauseSprint,
@@ -156,6 +170,8 @@ async function handleBranchPush({ student, branch, sha }) {
         });
         return;
       }
+      // Same commit already submitted and waiting on the gate: idempotent no-op.
+      if (task.submission && task.submission.sha === sha && ['submitted', 'gating'].includes(task.status)) return;
       const phase = state.session.sprint.phase;
       const shortSha = String(sha).slice(0, 7);
       if (phase !== 'sprint') {
@@ -174,8 +190,8 @@ async function handleBranchPush({ student, branch, sha }) {
           review: null,
         };
         task.submission = sub;
-        task.status = 'rejected';
-        task.history.push({ ts: now, event: 'rejected', text: `Push ${shortSha} rejected: sprint is not running` });
+        if (!transitionTask(task, 'rejected').ok) task.status = 'rejected';
+        addHistory(task, { event: 'rejected', text: `Push ${shortSha} rejected: sprint is not running` });
         addActivity(state, {
           type: 'reject',
           text: `🧊 ${st.name}'s push for "${task.title}" rejected — sprint not running`,
@@ -202,8 +218,16 @@ async function handleBranchPush({ student, branch, sha }) {
         review: null,
       };
       task.submission = sub;
-      task.status = 'gating';
-      task.history.push({ ts: now, event: 'submitted', text: `Pushed ${shortSha} (attempt ${attempt})` });
+      // claimed/rejected → gating directly is not a legal single hop: bounce via submitted.
+      if (!transitionTask(task, 'gating').ok) {
+        if (task.status === 'claimed' || task.status === 'rejected') {
+          transitionTask(task, 'submitted');
+          transitionTask(task, 'gating');
+        } else if (task.status !== 'gating') {
+          task.status = 'gating';
+        }
+      }
+      addHistory(task, { event: 'submitted', text: `Pushed ${shortSha} (attempt ${attempt})` });
       addActivity(state, {
         type: 'push',
         text: `⬆️ ${st.name} pushed ${shortSha} for "${task.title}"`,

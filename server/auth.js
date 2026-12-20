@@ -1,11 +1,16 @@
 // VibeClass — student tokens, teacher token, Basic auth parsing.
 import crypto from 'node:crypto';
+import { CONFIG } from './config.js';
 import { getState, mutate } from './state.js';
 
 const PALETTE = [
   '#22d3ee', '#a78bfa', '#f472b6', '#fb923c', '#4ade80', '#facc15',
   '#38bdf8', '#f87171', '#c084fc', '#34d399', '#fbbf24', '#60a5fa',
 ];
+
+export const NAME_MIN = 2;
+export const NAME_MAX = 32;
+export const MAX_STUDENTS = Number(CONFIG.maxStudents) > 0 ? Number(CONFIG.maxStudents) : 80;
 
 function safeEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
@@ -19,20 +24,32 @@ function safeEqual(a, b) {
   }
 }
 
-function cleanName(raw) {
-  const s = String(raw == null ? '' : raw)
-    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+/**
+ * Sanitize a student display name: trim, strip control chars (C0 + DEL + C1),
+ * collapse whitespace, cap at 32 chars. Returns '' when nothing usable remains.
+ */
+export function sanitizeName(raw) {
+  return String(raw == null ? '' : raw)
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+    .replace(/[\u200b-\u200f\u2028\u2029\ufeff]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 40);
-  return s || 'Student';
+    .slice(0, NAME_MAX)
+    .trim();
+}
+
+function cleanName(raw) {
+  return sanitizeName(raw) || 'Student';
 }
 
 export async function createStudent(rawName) {
   const name = cleanName(rawName);
   const token = crypto.randomBytes(12).toString('hex'); // 24 hex chars
-  const student = await mutate((state) => {
-    const existing = Object.values(state.students || {});
+  const outcome = await mutate((state) => {
+    const existing = Object.values(state.students || {}).filter((s) => s && typeof s === 'object');
+    if (existing.length >= MAX_STUDENTS) {
+      return { full: true, max: MAX_STUDENTS };
+    }
     const names = new Set(existing.map((s) => String(s.name || '').toLowerCase()));
     let finalName = name;
     if (names.has(finalName.toLowerCase())) {
@@ -40,10 +57,12 @@ export async function createStudent(rawName) {
       while (names.has(`${name} ${n}`.toLowerCase())) n += 1;
       finalName = `${name} ${n}`;
     }
+    finalName = finalName.slice(0, NAME_MAX);
     const nums = existing
       .map((s) => Number(String(s.id || '').replace(/^s/i, '')))
       .filter((n) => Number.isFinite(n));
     const nextId = (nums.length ? Math.max(...nums) : 0) + 1;
+    // Pick the first palette color not already in heavy use (falls back to modulo).
     const color = PALETTE[existing.length % PALETTE.length];
     const st = {
       id: `s${nextId}`,
@@ -55,9 +74,15 @@ export async function createStudent(rawName) {
       helpers: 0,
     };
     state.students[token] = st;
-    return st;
+    return { full: false, student: st };
   });
-  return { student, token };
+  if (outcome.full) {
+    const err = new Error(`Class is full (${outcome.max} students max)`);
+    err.code = 'CLASS_FULL';
+    err.status = 429;
+    throw err;
+  }
+  return { student: outcome.student, token };
 }
 
 export function findStudentByToken(token) {

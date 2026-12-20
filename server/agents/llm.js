@@ -334,3 +334,71 @@ function scanBalanced(s) {
   }
   return undefined;
 }
+
+// ---------------------------------------------------------------------------
+// Full provider chain: fast tier -> main tier -> hermes CLI -> (caller falls back to heuristic)
+// ---------------------------------------------------------------------------
+
+/**
+ * Like llmComplete, but tries the fast tier first, then the main HTTP tier, then the
+ * hermes CLI. Resolves { text, provider } where provider is 'fast' | 'main' | 'hermes'.
+ * Throws Error('LLM_UNAVAILABLE') when every provider fails or the LLM is disabled.
+ */
+export async function llmCompleteChain({ system = '', user = '', timeoutMs, maxTokens } = {}) {
+  const cfg = llmCfg();
+  if (CONFIG?.llm?.disabled) throw new Error('LLM_UNAVAILABLE');
+  const httpTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : cfg.timeoutMs;
+  const fast = CONFIG?.llm || {};
+  let lastErr = null;
+
+  // 1) fast tier
+  if (fast.fastModel && (fast.fastBaseUrl || cfg.baseUrl)) {
+    try {
+      const text = await httpComplete({
+        system,
+        user,
+        timeoutMs: httpTimeout,
+        maxTokens,
+        override: {
+          baseUrl: fast.fastBaseUrl || cfg.baseUrl,
+          apiKey: fast.fastApiKey || cfg.apiKey || '',
+          model: fast.fastModel,
+        },
+      });
+      return { text, provider: 'fast' };
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+
+  // 2) main tier
+  if (cfg.baseUrl) {
+    try {
+      const text = await httpComplete({ system, user, timeoutMs: httpTimeout, maxTokens });
+      return { text, provider: 'main' };
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+
+  // 3) hermes CLI
+  try {
+    let prompt = system ? `${system}\n\n${user}` : String(user || '');
+    if (prompt.length > HERMES_MAX_PROMPT) prompt = prompt.slice(0, HERMES_MAX_PROMPT) + '\n[truncated]';
+    const hermesTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : 120000;
+    const r = await runHermes(prompt, hermesTimeout);
+    const out = stripAnsi(r.stdout).trim();
+    if (r.found && r.ok && out) return { text: out, provider: 'hermes' };
+    if (r.found && out && !r.ok) {
+      lastErr = new Error(`hermes exited non-zero: ${stripAnsi(r.stderr).slice(0, 200)}`);
+    } else if (r.found) {
+      lastErr = new Error(`hermes produced no output: ${stripAnsi(r.stderr).slice(0, 200)}`);
+    }
+  } catch (e) {
+    lastErr = e;
+  }
+
+  const err = new Error('LLM_UNAVAILABLE');
+  if (lastErr) err.cause = lastErr;
+  throw err;
+}
