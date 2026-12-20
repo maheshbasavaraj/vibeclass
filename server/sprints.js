@@ -1,0 +1,439 @@
+// VibeClass — sprint phase machine (lobby → sprint → freeze → review → between).
+import { getState, mutate, addActivity, slugify, makeTask } from './state.js';
+import { broadcastState, toast } from './events.js';
+
+let ticker = null;
+let transitioning = false;
+let sessionEpoch = 0;
+let reviewPromise = null;
+const managers = new Map();
+
+const FREEZE_GRACE_MS = 20000;
+
+async function loadMod(name) {
+  if (managers.has(name)) {
+    const cached = managers.get(name);
+    if (cached.ok) return cached.value;
+    managers.delete(name);
+  }
+  try {
+    const value = await import(name);
+    managers.set(name, { ok: true, value });
+    return value;
+  } catch (err) {
+    throw err;
+  }
+}
+
+function withTimeout(promise, ms, label = 'timeout') {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(label)), ms);
+    if (timer.unref) timer.unref();
+  });
+  return Promise.race([Promise.resolve(promise), timeout]).finally(() => clearTimeout(timer));
+}
+
+function trunc(s, n = 2000) {
+  const str = String(s == null ? '' : s);
+  return str.length > n ? `${str.slice(0, n)}…` : str;
+}
+
+export function initSprints() {
+  if (ticker) return;
+  ticker = setInterval(() => {
+    tick().catch(() => {});
+  }, 250);
+}
+
+async function tick() {
+  if (transitioning) return;
+  let sp;
+  try {
+    sp = getState().session.sprint;
+  } catch {
+    return;
+  }
+  const now = Date.now();
+  if (sp.phase === 'sprint' && sp.endsAt && now >= sp.endsAt) {
+    await onSprintTimeUp();
+  } else if (sp.phase === 'freeze' && sp.endsAt && now >= sp.endsAt) {
+    await onFreezeEnd();
+  } else if (sp.phase === 'between' && sp.endsAt && now >= sp.endsAt) {
+    if (sp.autoNext) {
+      await startSprint({ by: 'auto' });
+    } else {
+      await mutate((state) => {
+        const s = state.session.sprint;
+        if (s.phase === 'between') s.endsAt = null;
+      }).catch(() => {});
+    }
+  }
+}
+
+async function onSprintTimeUp() {
+  if (transitioning) return;
+  transitioning = true;
+  try {
+    const did = await mutate((state) => {
+      const sp = state.session.sprint;
+      if (sp.phase !== 'sprint') return false;
+      if (!sp.endsAt || Date.now() < sp.endsAt) return false;
+      sp.phase = 'freeze';
+      sp.endsAt = Date.now() + FREEZE_GRACE_MS;
+      sp.remainingMs = null;
+      addActivity(state, {
+        type: 'sprint',
+        text: `⏰ Freeze! Sprint ${sp.number} — push your work now (20s grace)`,
+        level: 'warn',
+      });
+      return true;
+    });
+    if (did) {
+      toast('⏰ Time! Freeze', 'warn');
+      broadcastState();
+    }
+  } catch {
+  } finally {
+    transitioning = false;
+  }
+}
+
+async function runHealthAudit() {
+  try {
+    const sandbox = await loadMod('./sandbox.js');
+    const dir = await sandbox.ensureQueueWorktree();
+    const build = await sandbox.runBuild(dir);
+    const tests = await sandbox.runTests(dir);
+    return {
+      ok: !!(build && build.ok && tests && tests.ok),
+      build: { ok: !!(build && build.ok), ms: Number(build && build.ms) || 0, out: trunc(build && build.out, 1500) },
+      tests: { ok: !!(tests && tests.ok), ms: Number(tests && tests.ms) || 0, out: trunc(tests && tests.out, 1500) },
+      at: Date.now(),
+    };
+  } catch (err) {
+    return { ok: null, error: trunc(err && err.message ? err.message : err, 300), at: Date.now() };
+  }
+}
+
+async function onFreezeEnd() {
+  if (transitioning) return;
+  transitioning = true;
+  const epoch = sessionEpoch;
+  try {
+    const entered = await mutate((state) => {
+      const sp = state.session.sprint;
+      if (sp.phase !== 'freeze') return false;
+      sp.phase = 'review';
+      sp.endsAt = null;
+      sp.remainingMs = null;
+      addActivity(state, {
+        type: 'sprint',
+        text: `🧑‍⚖️ Sprint ${sp.number} freeze ended — collecting the gate queue`,
+        level: 'info',
+      });
+      return true;
+    });
+    if (!entered) return;
+    toast('🧑‍⚖️ Managers reviewing…', 'info');
+    broadcastState();
+
+    // Drain the merge queue (bounded wait) before judging stragglers.
+    try {
+      const mq = await loadMod('./merge-queue.js');
+      if (typeof mq.drain === 'function') await withTimeout(mq.drain(), 90000, 'drain timeout');
+    } catch {}
+    if (epoch !== sessionEpoch) return;
+
+    // Reject stragglers still queued + release claimed-but-unsubmitted tasks.
+    await mutate((state) => {
+      if (state.session.sprint.phase !== 'review') return;
+      const now = Date.now();
+      for (const task of state.tasks) {
+        if (!task) continue;
+        if (task.status === 'claimed' || task.status === 'rejected') {
+          task.status = 'backlog';
+          task.claimedBy = null;
+          task.claimedAt = null;
+          task.history.push({ ts: now, event: 'released', text: 'Released at freeze (not submitted)' });
+        } else if (
+          (task.status === 'submitted' || task.status === 'gating') &&
+          task.submission &&
+          task.submission.verdict == null
+        ) {
+          task.submission.verdict = 'rejected';
+          task.submission.reason = 'submitted after sprint freeze — push again next sprint';
+          if (!Array.isArray(task.submission.checks)) task.submission.checks = [];
+          task.status = 'backlog';
+          task.claimedBy = null;
+          task.claimedAt = null;
+          task.history.push({ ts: now, event: 'rejected', text: 'Submission dropped at freeze' });
+          addActivity(state, {
+            type: 'reject',
+            text: `⏱️ "${task.title}" submission dropped at freeze`,
+            taskId: task.id,
+            level: 'warn',
+          });
+        }
+      }
+    });
+    if (epoch !== sessionEpoch) return;
+
+    // Full test health audit on main.
+    const health = await runHealthAudit();
+    if (epoch !== sessionEpoch) return;
+    await mutate((state) => {
+      if (state.session.sprint.phase !== 'review') return;
+      state.session.sprint.health = health;
+    }).catch(() => {});
+
+    // Manager review (adds reviewSummary + new tasks).
+    await runManagerReview().catch(() => {});
+    if (epoch !== sessionEpoch) return;
+
+    let breakMs = null;
+    await mutate((state) => {
+      const sp = state.session.sprint;
+      if (sp.phase !== 'review') return;
+      sp.phase = 'between';
+      sp.startedAt = null;
+      sp.remainingMs = null;
+      const brk = Math.max(0, Number(sp.breakSec) || 20) * 1000;
+      sp.endsAt = sp.autoNext ? Date.now() + brk : null;
+      breakMs = brk;
+      addActivity(state, {
+        type: 'sprint',
+        text: sp.autoNext
+          ? `✅ Sprint ${sp.number} complete — next sprint starts in ${Math.round(brk / 1000)}s`
+          : `✅ Sprint ${sp.number} complete — waiting for teacher to start the next sprint`,
+        level: 'good',
+      });
+    });
+    toast('☕ Between sprints', 'info');
+    broadcastState();
+  } catch {
+  } finally {
+    transitioning = false;
+  }
+}
+
+export async function startSprint({ by = 'teacher' } = {}) {
+  try {
+    const result = await mutate((state) => {
+      const sp = state.session.sprint;
+      if (sp.phase === 'sprint' || sp.phase === 'freeze') {
+        return { ok: false, error: 'A sprint is already running' };
+      }
+      if (sp.phase === 'review') {
+        return { ok: false, error: 'Manager review is in progress' };
+      }
+      const now = Date.now();
+      const durationMs = Math.max(10, Number(sp.durationSec) || 600) * 1000;
+      sp.number = (Number(sp.number) || 0) + 1;
+      sp.phase = 'sprint';
+      sp.startedAt = now;
+      sp.endsAt = now + durationMs;
+      sp.remainingMs = null;
+      addActivity(state, {
+        type: 'sprint',
+        text: `🚀 Sprint ${sp.number} started (${Math.round(durationMs / 1000)}s)${by === 'auto' ? '' : ` by ${by}`}`,
+        level: 'fun',
+      });
+      return { ok: true, number: sp.number };
+    });
+    if (result.ok) {
+      toast(`🚀 Sprint ${result.number} started!`, 'good');
+      broadcastState();
+    }
+    return result.ok ? { ok: true } : { ok: false, error: result.error };
+  } catch (err) {
+    return { ok: false, error: String(err && err.message ? err.message : err) };
+  }
+}
+
+export function pauseSprint() {
+  const sp = getState().session.sprint;
+  if (sp.remainingMs != null) return;
+  if (sp.phase !== 'sprint' && sp.phase !== 'freeze' && sp.phase !== 'between') return;
+  if (!sp.endsAt) return;
+  const remaining = Math.max(0, Number(sp.endsAt) - Date.now());
+  sp.remainingMs = remaining;
+  sp.endsAt = null;
+  mutate(() => {}).catch(() => {});
+  toast('⏸️ Sprint paused', 'warn');
+}
+
+export function resumeSprint() {
+  const sp = getState().session.sprint;
+  if (sp.remainingMs == null) return;
+  const remaining = Math.max(0, Number(sp.remainingMs) || 0);
+  sp.remainingMs = null;
+  sp.endsAt = Date.now() + remaining;
+  mutate(() => {}).catch(() => {});
+  toast('▶️ Sprint resumed', 'info');
+}
+
+export function extendSprint(sec) {
+  const add = Math.round(Number(sec));
+  if (!Number.isFinite(add) || add <= 0) return;
+  const clamped = Math.min(3600, add);
+  const sp = getState().session.sprint;
+  let applied = false;
+  if (sp.remainingMs != null) {
+    sp.remainingMs = Math.max(0, Number(sp.remainingMs) || 0) + clamped * 1000;
+    applied = true;
+  } else if ((sp.phase === 'sprint' || sp.phase === 'freeze' || sp.phase === 'between') && sp.endsAt) {
+    sp.endsAt = Number(sp.endsAt) + clamped * 1000;
+    applied = true;
+  }
+  if (!applied) return;
+  mutate(() => {}).catch(() => {});
+  toast(`⏱️ Added ${clamped}s`, 'info');
+}
+
+export async function endSprintNow() {
+  try {
+    const did = await mutate((state) => {
+      const sp = state.session.sprint;
+      if (sp.phase !== 'sprint') return false;
+      sp.phase = 'freeze';
+      sp.endsAt = Date.now() + FREEZE_GRACE_MS;
+      sp.remainingMs = null;
+      addActivity(state, {
+        type: 'sprint',
+        text: `⏰ Teacher ended sprint ${sp.number} — freeze (20s grace)`,
+        level: 'warn',
+      });
+      return true;
+    });
+    if (did) {
+      toast('⏰ Time! Freeze', 'warn');
+      broadcastState();
+    }
+  } catch {}
+}
+
+function normalizeNewTask(t) {
+  if (!t || typeof t !== 'object' || !String(t.title || '').trim()) return null;
+  const slug = slugify(t.slug || t.title);
+  return {
+    title: String(t.title).trim().slice(0, 140),
+    description: String(t.description || ''),
+    acceptance: Array.isArray(t.acceptance) ? t.acceptance.map(String) : [],
+    allowedFiles:
+      Array.isArray(t.allowedFiles) && t.allowedFiles.length
+        ? t.allowedFiles.map(String)
+        : [`src/features/${slug}*.js`, `src/features/${slug}*.css`, `test/${slug}*.test.mjs`],
+    points: Number.isFinite(Number(t.points)) ? Number(t.points) : undefined,
+    difficulty: ['easy', 'medium', 'hard'].includes(t.difficulty) ? t.difficulty : 'medium',
+    slug,
+  };
+}
+
+export async function runManagerReview() {
+  if (reviewPromise) return reviewPromise;
+  const epoch = sessionEpoch;
+  reviewPromise = (async () => {
+    let st;
+    try {
+      st = getState();
+    } catch {
+      return { summary: '', kudos: [], tips: [], newTasks: [] };
+    }
+    const sprintNumber = Number(st.session.sprint.number) || 0;
+    let result = null;
+    try {
+      const mgr = await loadMod('./agents/manager-agent.js');
+      if (typeof mgr.endOfSprintReview === 'function') {
+        let snapshot;
+        try {
+          snapshot = structuredClone(st);
+        } catch {
+          snapshot = JSON.parse(JSON.stringify(st));
+        }
+        result = await withTimeout(mgr.endOfSprintReview({ state: snapshot, sprintNumber }), 30000, 'manager review timeout');
+      }
+    } catch {}
+    if (!result || typeof result !== 'object') {
+      result = {
+        summary: sprintNumber ? `Sprint ${sprintNumber} complete.` : 'Review complete.',
+        kudos: [],
+        tips: [],
+        newTasks: [],
+        source: 'fallback',
+      };
+    }
+    if (epoch !== sessionEpoch) return result;
+
+    const summary = {
+      summary: String(result.summary || ''),
+      kudos: Array.isArray(result.kudos) ? result.kudos : [],
+      tips: Array.isArray(result.tips) ? result.tips : [],
+      source: result.source || 'heuristic',
+      at: Date.now(),
+      sprint: sprintNumber,
+    };
+    const candidateTasks = (Array.isArray(result.newTasks) ? result.newTasks : [])
+      .map(normalizeNewTask)
+      .filter(Boolean)
+      .slice(0, 8);
+
+    try {
+      await mutate((state) => {
+        if (epoch !== sessionEpoch) return;
+        const sp = state.session.sprint;
+        sp.reviewSummary = summary;
+        const existingSlugs = new Set(state.tasks.map((t) => slugify(t.title)));
+        for (const t of candidateTasks) {
+          if (existingSlugs.has(t.slug)) continue;
+          existingSlugs.add(t.slug);
+          makeTask(state, {
+            ...t,
+            sprint: (Number(sp.number) || 0) + 1,
+            createdBy: 'manager-agent',
+            createdText: 'Planned by manager agent',
+          });
+        }
+        addActivity(state, {
+          type: 'review',
+          text: `📝 Sprint ${sprintNumber} review is in`,
+          level: 'good',
+        });
+      });
+      toast(`📝 Sprint ${sprintNumber} review ready`, 'good');
+      broadcastState();
+    } catch {}
+    return summary;
+  })().finally(() => {
+    reviewPromise = null;
+  });
+  return reviewPromise;
+}
+
+export async function resetSession() {
+  sessionEpoch += 1;
+  try {
+    await mutate((state) => {
+      state.tasks = [];
+      state.activity = [];
+      state.counters = { task: 0, activity: 0, submission: 0 };
+      for (const st of Object.values(state.students || {})) {
+        if (!st) continue;
+        st.points = 0;
+        st.completed = 0;
+        st.helpers = 0;
+      }
+      const sp = state.session.sprint;
+      sp.number = 0;
+      sp.phase = 'lobby';
+      sp.startedAt = null;
+      sp.endsAt = null;
+      sp.remainingMs = null;
+      sp.reviewSummary = null;
+      sp.health = null;
+      addActivity(state, { type: 'system', text: '🔄 Session reset by teacher', level: 'info' });
+    });
+    toast('🔄 Session reset', 'info');
+    broadcastState();
+  } catch {}
+}

@@ -1,0 +1,19 @@
+/* Feature: clock */
+.clock-widget {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+.clock-face {
+  font-family: var(--mono, monospace);
+  font-size: clamp(2.2rem, 5vw, 3.1rem);
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--cyan, #22d3ee);
+  text-shadow: 0 0 28px rgba(34, 211, 238, 0.55);
+}
+.clock-greet { margin: 4px 0 0; font-weight: 700; color: var(--ink, #eef0ff); }
+.clock-meta { margin: 0; color: var(--muted, #9aa0c8); font-size: 0.82rem; }

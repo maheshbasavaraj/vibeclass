@@ -1,0 +1,17 @@
+{
+  "name": "vibeclass",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "VibeClass — classroom vibe-coding cockpit: teacher tasking, student agents, git push, agent gatekeeping, live preview, 10-minute sprints.",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node server/index.js",
+    "test": "node --test test/"
+  },
+  "engines": { "node": ">=22" },
+  "dependencies": {
+    "express": "^5.1.0",
+    "ws": "^8.18.3"
+  }
+}

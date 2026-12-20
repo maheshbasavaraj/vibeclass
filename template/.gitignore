@@ -1,0 +1,4 @@
+dist/
+TASK.md
+.vibe/
+node_modules/

@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#06070f" />
+  <meta name="description" content="VibeClass — the arcade mission-control dashboard for your classroom sprint." />
+  <title>VibeClass — Mission Control</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%E2%9A%A1%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body data-phase="lobby">
+  <!-- Ambient background: electric grid + noise + phase glow (CSS only) -->
+  <div id="bg-fx" aria-hidden="true"></div>
+  <!-- Floating emoji burst layer -->
+  <div id="fx-layer" aria-hidden="true"></div>
+  <!-- Confetti canvas -->
+  <canvas id="confetti" aria-hidden="true"></canvas>
+  <!-- Toast stack -->
+  <div id="toasts" aria-live="polite" aria-atomic="false"></div>
+
+  <!-- ============================================================
+       COCKPIT
+       ============================================================ -->
+  <div id="cockpit" class="cockpit">
+    <header class="topbar">
+      <a class="brand" href="./" aria-label="VibeClass home">
+        <span class="logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="24" height="24" focusable="false"><path d="M13.2 2 4.4 13.4h6.2L8.9 22l9.1-11.9h-6.4L13.2 2Z" fill="currentColor"/></svg>
+        </span>
+        <span class="brand-text">
+          <span class="brand-name">VibeClass</span>
+          <span class="brand-sub">Mission Control</span>
+        </span>
+      </a>
+
+      <div class="sprint-block">
+        <div class="timer" id="timer-wrap" role="timer" aria-label="Sprint timer">
+          <svg class="ring" viewBox="0 0 120 120" aria-hidden="true" focusable="false">
+            <defs>
+              <linearGradient id="ring-grad" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="var(--accent-2)" />
+                <stop offset="1" stop-color="var(--accent-3)" />
+              </linearGradient>
+            </defs>
+            <circle class="ring-bg" cx="60" cy="60" r="52" />
+            <circle class="ring-fg" id="timer-ring" cx="60" cy="60" r="52" />
+          </svg>
+          <div class="timer-face">
+            <div class="timer-num" id="timer-num">--:--</div>
+            <div class="timer-sub" id="timer-sub">syncing</div>
+          </div>
+        </div>
+        <div class="sprint-meta">
+          <div class="sprint-line">
+            <span class="sprint-no" id="sprint-no">Sprint 00</span>
+            <span class="phase-pill" id="phase-pill"><i class="phase-dot" aria-hidden="true"></i><span id="phase-label">Lobby</span></span>
+          </div>
+          <div class="phase-note" id="phase-note">Connecting to mission control…</div>
+          <div class="status-line">
+            <span class="queue-chip" id="queue-chip"><i class="qdot" aria-hidden="true"></i><span id="queue-text">Gate clear</span></span>
+            <span class="conn" id="conn" data-state="wait"><i class="conn-dot" aria-hidden="true"></i><span id="conn-text">Connecting…</span></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="top-right">
+        <button type="button" class="icon-btn" id="sound-btn" aria-pressed="false" aria-label="Toggle sound" title="Sound off — click to enable blips">🔇</button>
+        <div class="identity" id="identity"></div>
+      </div>
+    </header>
+
+    <!-- ============================================================
+         TEACHER CONTROL DECK (visible only with a teacher token)
+         ============================================================ -->
+    <section class="teacher panel" id="teacher-panel" hidden aria-label="Teacher control deck">
+      <div class="panel-head teacher-head">
+        <h2 class="panel-title">Teacher Control Deck</h2>
+        <span class="badge badge-teacher">🎓 Teacher mode</span>
+        <span class="panel-hint">Changes broadcast to every screen instantly.</span>
+        <button type="button" class="btn sm ghost" id="teacher-logout" title="Lock the control deck">Exit teacher</button>
+      </div>
+      <div class="teacher-grid">
+        <div class="t-col">
+          <div class="t-label">Mission brief</div>
+          <textarea id="goal-input" class="input textarea" rows="3" placeholder="What are we building today? e.g. A study timer with flashcard decks and streak tracking" spellcheck="true"></textarea>
+          <div class="t-row">
+            <button type="button" class="btn primary" id="goal-decompose">✨ Decompose with Main Agent</button>
+            <span class="t-note" id="goal-note"></span>
+          </div>
+          <details class="manual-add" id="manual-add">
+            <summary>＋ Add a task manually</summary>
+            <div class="form-grid">
+              <input id="mt-title" class="input" placeholder="Title — e.g. Flashcard deck" maxlength="80" />
+              <textarea id="mt-desc" class="input textarea" rows="2" placeholder="Short description of what to build"></textarea>
+              <textarea id="mt-accept" class="input textarea" rows="2" placeholder="Acceptance criteria — one per line"></textarea>
+              <input id="mt-files" class="input mono" placeholder="Allowed files, comma separated — e.g. src/features/deck*.js, test/deck*.test.mjs" />
+              <div class="t-row">
+                <label class="mini-field">Points <input id="mt-points" class="input" type="number" min="1" max="500" step="5" value="10" /></label>
+                <label class="mini-field">Difficulty
+                  <select id="mt-diff" class="input">
+                    <option value="easy">easy</option>
+                    <option value="medium" selected>medium</option>
+                    <option value="hard">hard</option>
+                  </select>
+                </label>
+                <button type="button" class="btn" id="mt-add">＋ Add task</button>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <div class="t-col">
+          <div class="t-label">Sprint controls</div>
+          <div class="t-row">
+            <label class="mini-field">Duration (sec) <input id="cfg-duration" class="input" type="number" min="30" max="7200" step="30" /></label>
+            <button type="button" class="btn sm" id="cfg-duration-apply">Apply</button>
+            <button type="button" class="toggle on" id="cfg-ai" role="switch" aria-checked="true"><i class="switch" aria-hidden="true"></i>AI review</button>
+            <button type="button" class="toggle on" id="cfg-autonext" role="switch" aria-checked="true"><i class="switch" aria-hidden="true"></i>Auto-next</button>
+          </div>
+          <div class="t-row">
+            <button type="button" class="btn primary" id="act-start">▶ Start sprint</button>
+            <button type="button" class="btn" id="act-pause">⏸ Pause</button>
+            <button type="button" class="btn" id="act-resume">▶ Resume</button>
+            <button type="button" class="btn" id="act-extend">＋1 min</button>
+            <button type="button" class="btn warn" id="act-end">⏹ End now</button>
+          </div>
+          <div class="t-row">
+            <button type="button" class="btn" id="act-review">🧑‍⚖️ Run manager review</button>
+            <button type="button" class="btn" id="act-rollback">↩ Rollback last deploy</button>
+            <button type="button" class="btn danger" id="act-reset">♻ Reset session</button>
+          </div>
+          <div class="t-note mono" id="sprint-note"></div>
+        </div>
+
+        <div class="t-col">
+          <div class="t-label">Classroom</div>
+          <div class="t-kv"><span>Clone base URL</span><code class="mono" id="repo-url"></code></div>
+          <div class="t-row">
+            <button type="button" class="btn sm" id="copy-repo-url">📋 Copy clone URL</button>
+            <span class="t-note" id="repo-note"></span>
+          </div>
+          <div class="t-kv"><span>Students</span><strong id="teacher-students">0 joined</strong></div>
+          <div class="t-note">PIN hint: the teacher PIN comes from <code class="mono">TEACHER_PIN</code> (or the session default). Share the class URL — students just type their name to join.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================
+         MAIN 3-COLUMN GRID
+         ============================================================ -->
+    <main class="grid">
+      <!-- LEFT: task board -->
+      <section class="panel board-panel" aria-label="Task board">
+        <div class="panel-head">
+          <h2 class="panel-title">Task Board</h2>
+          <span class="panel-count" id="board-count">0 tasks</span>
+          <span class="panel-hint" id="board-hint"></span>
+        </div>
+        <div class="board-cols" id="board-cols"></div>
+      </section>
+
+      <!-- CENTER: live preview + sprint health -->
+      <div class="center-col">
+        <section class="panel preview-panel" aria-label="Live preview">
+          <div class="panel-head">
+            <h2 class="panel-title">Live Preview</h2>
+            <span class="live-badge off" id="live-badge"><i aria-hidden="true"></i>LIVE</span>
+            <span class="sha-chip mono" id="live-sha" hidden></span>
+            <span class="panel-hint" id="live-time"></span>
+            <a class="open-link" id="live-open" href="/live/" target="_blank" rel="noopener" hidden>Open ↗</a>
+          </div>
+          <div class="preview-frame" id="preview-frame">
+            <div class="preview-empty" id="preview-empty">
+              <div class="preview-empty-icon" aria-hidden="true">🛰️</div>
+              <div class="preview-empty-title">No deploy yet</div>
+              <div class="preview-empty-sub">The first merged task goes live right here — auto-reloading with a flash.</div>
+            </div>
+            <iframe id="live-frame" title="Live classroom app preview" hidden></iframe>
+            <div class="preview-flash" id="preview-flash" aria-hidden="true"></div>
+          </div>
+        </section>
+
+        <section class="panel health-panel" aria-label="Sprint health">
+          <div class="panel-head">
+            <h2 class="panel-title">Sprint Health</h2>
+            <span class="badge" id="health-badge">idle</span>
+          </div>
+          <div class="health-grid" id="health-grid"></div>
+          <div class="health-audit" id="health-audit"></div>
+        </section>
+      </div>
+
+      <!-- RIGHT: leaderboard, recap, activity -->
+      <aside class="side-col">
+        <section class="panel leader-panel" aria-label="Leaderboard">
+          <div class="panel-head">
+            <h2 class="panel-title">Leaderboard</h2>
+            <span class="panel-hint" id="leader-count"></span>
+          </div>
+          <ol class="leader-list" id="leader-list"></ol>
+          <div class="leader-empty" id="leader-empty" hidden>No builders yet — join to get on the board.</div>
+        </section>
+
+        <section class="panel recap-panel" id="recap-panel" hidden aria-label="Sprint recap">
+          <div class="panel-head">
+            <h2 class="panel-title">✨ Sprint Recap</h2>
+            <span class="panel-hint" id="recap-when"></span>
+          </div>
+          <div class="recap-body" id="recap-body"></div>
+        </section>
+
+        <section class="panel activity-panel" aria-label="Activity feed">
+          <div class="panel-head">
+            <h2 class="panel-title">Activity</h2>
+            <span class="live-dot" title="Live feed" aria-hidden="true"></span>
+          </div>
+          <div class="activity-list" id="activity-list"></div>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <!-- ============================================================
+       OVERLAYS
+       ============================================================ -->
+  <!-- Join / landing -->
+  <div class="overlay" id="join-overlay" hidden>
+    <div class="join-card">
+      <div class="join-logo" aria-hidden="true">⚡</div>
+      <h1 class="join-title">Vibe<span>Class</span></h1>
+      <p class="join-tagline">Ship features. Break nothing. Win the sprint.</p>
+      <p class="join-peek" id="join-peek">Connecting to the classroom…</p>
+      <form id="join-form" class="join-form" autocomplete="off">
+        <input id="join-name" class="input big" name="name" placeholder="Your name" maxlength="24" autocomplete="nickname" aria-label="Your name" required />
+        <button type="submit" class="btn primary big" id="join-btn">Enter the cockpit →</button>
+      </form>
+      <div class="join-error" id="join-error" role="alert" hidden></div>
+      <div class="join-foot">
+        <button type="button" class="link-btn" id="open-teacher">Teacher sign in</button>
+        <span class="dot-sep" aria-hidden="true">·</span>
+        <button type="button" class="link-btn" id="spectate-btn">Just spectating</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Teacher login -->
+  <div class="overlay" id="teacher-modal" hidden role="dialog" aria-modal="true" aria-labelledby="teacher-modal-title">
+    <div class="modal-card">
+      <button class="modal-x" type="button" data-close="teacher-modal" aria-label="Close">✕</button>
+      <div class="modal-icon" aria-hidden="true">🎓</div>
+      <h2 id="teacher-modal-title" class="modal-title">Teacher access</h2>
+      <p class="modal-sub">Enter the teacher PIN to open the control deck and run the sprint.</p>
+      <form id="teacher-form" autocomplete="off">
+        <input id="teacher-pin" class="input big mono" type="password" inputmode="numeric" placeholder="PIN" maxlength="12" autocomplete="off" aria-label="Teacher PIN" required />
+        <button type="submit" class="btn primary big" id="teacher-btn">Unlock controls</button>
+      </form>
+      <div class="join-error" id="teacher-error" role="alert" hidden></div>
+    </div>
+  </div>
+
+  <!-- Setup commands -->
+  <div class="overlay" id="cmd-modal" hidden role="dialog" aria-modal="true" aria-labelledby="cmd-title">
+    <div class="modal-card wide">
+      <button class="modal-x" type="button" data-close="cmd-modal" aria-label="Close">✕</button>
+      <h2 id="cmd-title" class="modal-title">🚀 Set up <span id="cmd-task-id" class="mono"></span></h2>
+      <p class="modal-sub" id="cmd-sub"></p>
+      <div class="cmd-list" id="cmd-list"></div>
+      <div class="cmd-note mono" id="cmd-note"></div>
+      <div class="t-row">
+        <button type="button" class="btn primary" id="cmd-copy-all">📋 Copy all commands</button>
+        <button type="button" class="btn ghost" data-close="cmd-modal">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <noscript>
+    <div class="noscript">VibeClass needs JavaScript enabled to run the mission-control dashboard.</div>
+  </noscript>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

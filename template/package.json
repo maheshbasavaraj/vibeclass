@@ -1,0 +1,14 @@
+{
+  "name": "class-app",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "VibeClass — the zero-dependency class app. Built live by students.",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/",
+    "start": "node vibe.mjs start",
+    "submit": "node vibe.mjs submit",
+    "status": "node vibe.mjs status"
+  }
+}

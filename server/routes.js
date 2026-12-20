@@ -1,0 +1,1058 @@
+// VibeClass — Express routes: public API, teacher API, git, live preview, static web.
+import express from 'express';
+import fsp from 'node:fs/promises';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { CONFIG, toGitPath } from './config.js';
+import { getState, mutate, addActivity, publicSnapshot, makeTask, slugify } from './state.js';
+import { toast } from './events.js';
+import {
+  createStudent,
+  findStudentByToken,
+  getTeacherToken,
+  isTeacher,
+  studentTokenFromReq,
+} from './auth.js';
+import { handleGit, setSubmissionHandler, notifyBranchPush } from './git-server.js';
+import {
+  startSprint,
+  pauseSprint,
+  resumeSprint,
+  extendSprint,
+  endSprintNow,
+  runManagerReview,
+  resetSession,
+} from './sprints.js';
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+const modCache = new Map();
+function loadMod(spec) {
+  const cached = modCache.get(spec);
+  if (cached) return cached;
+  const p = import(spec).then(
+    (m) => m,
+    (err) => {
+      modCache.delete(spec);
+      throw err;
+    }
+  );
+  modCache.set(spec, p);
+  return p;
+}
+
+function withTimeout(promise, ms, label = 'timeout') {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(label)), ms);
+    if (timer.unref) timer.unref();
+  });
+  return Promise.race([Promise.resolve(promise), timeout]).finally(() => clearTimeout(timer));
+}
+
+function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const ba = Buffer.from(a, 'utf8');
+  const bb = Buffer.from(b, 'utf8');
+  if (ba.length !== bb.length) return false;
+  try {
+    return crypto.timingSafeEqual(ba, bb);
+  } catch {
+    return false;
+  }
+}
+
+function globToRegExp(glob) {
+  const s = String(glob || '').replace(/\\/g, '/');
+  let re = '';
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === '*') {
+      if (s[i + 1] === '*') {
+        if (s[i + 2] === '/') {
+          re += '(?:.*/)?';
+          i += 2;
+        } else {
+          re += '.*';
+          i += 1;
+        }
+      } else {
+        re += '[^/]*';
+      }
+    } else if (ch === '?') {
+      re += '[^/]';
+    } else {
+      re += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  return new RegExp(`^${re}$`);
+}
+
+function globMatch(glob, filePath) {
+  try {
+    return globToRegExp(glob).test(String(filePath).replace(/\\/g, '/'));
+  } catch {
+    return false;
+  }
+}
+
+const FORBIDDEN_PATHS = [/^AGENTS\.md$/i, /^vibe\.mjs$/i, /^scripts\//i, /^package(-lock)?\.json$/i, /^index\.html$/i, /^src\/main\.js$/i];
+
+function isForbiddenPath(p) {
+  return FORBIDDEN_PATHS.some((re) => re.test(p));
+}
+
+function studentAuth(req) {
+  const token = studentTokenFromReq(req);
+  if (!token) return null;
+  return findStudentByToken(token);
+}
+
+function requireTeacher(req, res) {
+  if (isTeacher(req)) return true;
+  res.status(401).json({ error: 'Teacher authentication required' });
+  return false;
+}
+
+function taskIdParam(req) {
+  const id = Number(req.params.id);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+function requestHost(req) {
+  const host = (req.headers && req.headers.host) || `localhost:${CONFIG.port}`;
+  const proto = (req.protocol || 'http').replace(/[^a-z]/gi, '') || 'http';
+  return { host, proto };
+}
+
+// ---------------------------------------------------------------------------
+// Push → submission flow (registered with git-server)
+// ---------------------------------------------------------------------------
+
+async function handleBranchPush({ student, branch, sha }) {
+  try {
+    if (!student || !branch || !sha) return;
+    const now = Date.now();
+    let enqueueMe = null;
+    let taskId = null;
+    let taskTitle = '';
+
+    await mutate((state) => {
+      const task = state.tasks.find((t) => t.branch === branch);
+      if (!task) return;
+      const st = Object.values(state.students || {}).find((s) => s.id === student.id);
+      if (!st) return;
+      if (task.status === 'merged') return;
+      if (task.claimedBy !== st.id) {
+        addActivity(state, {
+          type: 'push',
+          text: `⚠️ ${st.name} pushed to ${branch} but doesn't own that task`,
+          student: st.name,
+          taskId: task.id,
+          level: 'warn',
+        });
+        return;
+      }
+      const phase = state.session.sprint.phase;
+      const shortSha = String(sha).slice(0, 7);
+      if (phase !== 'sprint') {
+        const attempt = task.submission ? (Number(task.submission.attempt) || 0) + 1 : 1;
+        const sub = {
+          id: ++state.counters.submission,
+          sha,
+          branch,
+          taskId: task.id,
+          studentId: st.id,
+          at: now,
+          attempt,
+          verdict: 'rejected',
+          reason: 'Sprint is frozen — push again next sprint',
+          checks: [],
+          review: null,
+        };
+        task.submission = sub;
+        task.status = 'rejected';
+        task.history.push({ ts: now, event: 'rejected', text: `Push ${shortSha} rejected: sprint is not running` });
+        addActivity(state, {
+          type: 'reject',
+          text: `🧊 ${st.name}'s push for "${task.title}" rejected — sprint not running`,
+          student: st.name,
+          taskId: task.id,
+          level: 'warn',
+        });
+        taskId = task.id;
+        taskTitle = task.title;
+        return;
+      }
+      const attempt = task.submission ? (Number(task.submission.attempt) || 0) + 1 : 1;
+      const sub = {
+        id: ++state.counters.submission,
+        sha,
+        branch,
+        taskId: task.id,
+        studentId: st.id,
+        at: now,
+        attempt,
+        verdict: null,
+        reason: null,
+        checks: [],
+        review: null,
+      };
+      task.submission = sub;
+      task.status = 'gating';
+      task.history.push({ ts: now, event: 'submitted', text: `Pushed ${shortSha} (attempt ${attempt})` });
+      addActivity(state, {
+        type: 'push',
+        text: `⬆️ ${st.name} pushed ${shortSha} for "${task.title}"`,
+        student: st.name,
+        taskId: task.id,
+        level: 'info',
+      });
+      enqueueMe = { ...sub };
+      taskId = task.id;
+      taskTitle = task.title;
+    });
+
+    if (enqueueMe) {
+      toast(`📦 ${student.name} submitted "${taskTitle}" — gating…`, 'info', { student: student.name, taskId });
+      try {
+        const mq = await loadMod('./merge-queue.js');
+        if (typeof mq.enqueue === 'function') mq.enqueue(enqueueMe);
+      } catch {}
+    } else if (taskId && getState().tasks.find((t) => t.id === taskId)?.status === 'rejected') {
+      toast('🧊 Push rejected — sprint is not running', 'warn', { student: student.name, taskId });
+    }
+  } catch {}
+}
+
+setSubmissionHandler(handleBranchPush);
+
+// ---------------------------------------------------------------------------
+// Router
+// ---------------------------------------------------------------------------
+
+export function createRoutes() {
+  const router = express.Router();
+  const api = express.Router();
+  api.use(express.json({ limit: '2mb' }));
+
+  const h = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+  const helperLastRun = new Map();
+
+  // ----- Public ------------------------------------------------------------
+
+  api.get('/health', (req, res) => {
+    const st = getState();
+    const snap = publicSnapshot();
+    res.json({
+      ok: true,
+      phase: st.session.sprint.phase,
+      live: snap.live,
+      sprint: st.session.sprint.number,
+      serverNow: Date.now(),
+    });
+  });
+
+  api.get('/state', (req, res) => {
+    res.json(publicSnapshot());
+  });
+
+  api.post(
+    '/join',
+    h(async (req, res) => {
+      const name = req.body && req.body.name;
+      if (typeof name !== 'string' || !name.trim()) {
+        return res.status(400).json({ error: 'name is required' });
+      }
+      const { student, token } = await createStudent(name);
+      await mutate((state) => {
+        const st = state.students[token];
+        addActivity(state, {
+          type: 'join',
+          text: `👋 ${st ? st.name : name} joined the class`,
+          student: st ? st.name : undefined,
+          level: 'fun',
+        });
+      });
+      toast(`👋 ${student.name} joined!`, 'fun');
+      const { host, proto } = requestHost(req);
+      const base = `${proto}://${host}`;
+      const cloneUrlSafe = `${base}/git/class.git`;
+      return res.json({
+        student: { id: student.id, name: student.name, color: student.color },
+        token,
+        cloneUrl: `${proto}://${student.id}:${token}@${host}/git/class.git`,
+        cloneUrlSafe,
+        // Copy-paste clone command. `-c credential.helper=` stops Windows Git Credential
+        // Manager from popping its GUI selector and hanging non-interactive IDE agents.
+        cloneCommand: `git -c credential.helper= clone ${proto}://${student.id}:${token}@${host}/git/class.git`,
+        branchHint: 'task-<id>-<slug> — run: node vibe.mjs start --task <id>',
+        webUrl: `${base}/`,
+      });
+    })
+  );
+
+  api.get('/tasks/:id/brief', (req, res) => {
+    const id = taskIdParam(req);
+    if (!id) return res.status(400).json({ error: 'Invalid task id' });
+    const task = getState().tasks.find((t) => t.id === id);
+    if (!task) return res.status(404).json({ error: 'Task not found' });
+    const lines = [
+      `Task #${task.id} — ${task.title}`,
+      `Branch: ${task.branch}`,
+      `Points: ${task.points}  |  Difficulty: ${task.difficulty}  |  Status: ${task.status}`,
+      '',
+      task.description || '(no description)',
+      '',
+      'Acceptance criteria:',
+      ...(task.acceptance && task.acceptance.length
+        ? task.acceptance.map((a) => `  - [ ] ${a}`)
+        : ['  (none specified)']),
+      '',
+      'Allowed files:',
+      ...(task.allowedFiles || []).map((f) => `  - ${f}`),
+      '',
+      'Workflow:',
+      `  1) node vibe.mjs start --task ${task.id}`,
+      '  2) edit the allowed files (keep exports: id, title, mount)',
+      '  3) node scripts/build.mjs && node --test test/',
+      '  4) node vibe.mjs submit -m "describe your change"',
+      '',
+      'The gate runs: scope check → syntax → build → tests → AI review → merge → deploy.',
+      '',
+    ];
+    res.set('Content-Type', 'text/plain; charset=utf-8');
+    return res.send(lines.join('\n'));
+  });
+
+  api.post(
+    '/tasks/:id/claim',
+    h(async (req, res) => {
+      const auth = studentAuth(req);
+      if (!auth) return res.status(401).json({ error: 'Student token required' });
+      const id = taskIdParam(req);
+      if (!id) return res.status(400).json({ error: 'Invalid task id' });
+      const token = auth.token;
+      let outcome;
+      try {
+        outcome = await mutate((state) => {
+          const task = state.tasks.find((t) => t.id === id);
+          if (!task) return { status: 404, error: 'Task not found' };
+          const st = state.students[token];
+          if (!st) return { status: 401, error: 'Unknown student' };
+          const phase = state.session.sprint.phase;
+          if (phase !== 'sprint') {
+            return { status: 409, error: 'Tasks can only be claimed during a sprint' };
+          }
+          if (task.status !== 'backlog') {
+            return { status: 409, error: `Task is not available (status: ${task.status})` };
+          }
+          const active = state.tasks.find(
+            (t) =>
+              t.claimedBy === st.id &&
+              ['claimed', 'submitted', 'gating', 'rejected'].includes(t.status)
+          );
+          if (active) {
+            return { status: 409, error: `You already have an active task (#${active.id} ${active.title})` };
+          }
+          const now = Date.now();
+          task.status = 'claimed';
+          task.claimedBy = st.id;
+          task.claimedAt = now;
+          task.history.push({ ts: now, event: 'claimed', text: `Claimed by ${st.name}` });
+          addActivity(state, {
+            type: 'claim',
+            text: `✋ ${st.name} claimed "${task.title}" (+${task.points} pts)`,
+            student: st.name,
+            taskId: task.id,
+            level: 'info',
+          });
+          return { status: 200, task, branch: task.branch, studentName: st.name };
+        });
+      } catch (err) {
+        return res.status(500).json({ error: 'Failed to claim task' });
+      }
+      if (outcome.status !== 200) return res.status(outcome.status).json({ error: outcome.error });
+      toast(`✋ ${outcome.studentName} claimed "${outcome.task.title}"`, 'info', {
+        student: outcome.studentName,
+        taskId: outcome.task.id,
+      });
+      return res.json({ ok: true, task: outcome.task, branch: outcome.branch });
+    })
+  );
+
+  api.post(
+    '/tasks/:id/release',
+    h(async (req, res) => {
+      const auth = studentAuth(req);
+      if (!auth) return res.status(401).json({ error: 'Student token required' });
+      const id = taskIdParam(req);
+      if (!id) return res.status(400).json({ error: 'Invalid task id' });
+      const token = auth.token;
+      let outcome;
+      try {
+        outcome = await mutate((state) => {
+          const task = state.tasks.find((t) => t.id === id);
+          if (!task) return { status: 404, error: 'Task not found' };
+          const st = state.students[token];
+          if (!st) return { status: 401, error: 'Unknown student' };
+          if (task.claimedBy !== st.id) {
+            return { status: 403, error: 'You can only release your own task' };
+          }
+          if (task.status === 'merged') return { status: 409, error: 'Merged tasks cannot be released' };
+          if (task.status === 'submitted' || task.status === 'gating') {
+            return { status: 409, error: 'Your submission is being gated — wait for the verdict' };
+          }
+          const now = Date.now();
+          task.status = 'backlog';
+          task.claimedBy = null;
+          task.claimedAt = null;
+          task.history.push({ ts: now, event: 'released', text: `Released by ${st.name}` });
+          addActivity(state, {
+            type: 'release',
+            text: `↩️ ${st.name} released "${task.title}"`,
+            student: st.name,
+            taskId: task.id,
+            level: 'info',
+          });
+          return { status: 200 };
+        });
+      } catch {
+        return res.status(500).json({ error: 'Failed to release task' });
+      }
+      if (outcome.status !== 200) return res.status(outcome.status).json({ error: outcome.error });
+      return res.json({ ok: true });
+    })
+  );
+
+  api.post(
+    '/tasks/:id/spawn-helper',
+    h(async (req, res) => {
+      const auth = studentAuth(req);
+      if (!auth) return res.status(401).json({ error: 'Student token required' });
+      const student = auth.student;
+      const id = taskIdParam(req);
+      if (!id) return res.status(400).json({ error: 'Invalid task id' });
+      const st0 = getState();
+      const task = st0.tasks.find((t) => t.id === id);
+      if (!task) return res.status(404).json({ error: 'Task not found' });
+      if (st0.session.sprint.phase !== 'sprint') {
+        return res.status(409).json({ error: 'AI helper is only available during a sprint' });
+      }
+      if (task.claimedBy !== student.id) {
+        return res.status(403).json({ error: 'You can only use the AI helper on your own task' });
+      }
+      if (!['claimed', 'rejected'].includes(task.status)) {
+        return res.status(409).json({ error: `AI helper needs a claimed or rejected task (status: ${task.status})` });
+      }
+      const now = Date.now();
+      const last = helperLastRun.get(student.id) || 0;
+      if (now - last < 90000) {
+        const wait = Math.ceil((90000 - (now - last)) / 1000);
+        return res.status(429).json({ error: `AI helper is cooling down — try again in ${wait}s` });
+      }
+      helperLastRun.set(student.id, now);
+
+      let workDir = null;
+      try {
+        const helper = await loadMod('./agents/helper-agent.js');
+        if (typeof helper.draftFeature !== 'function') throw new Error('LLM_UNAVAILABLE');
+        const sandbox = await loadMod('./sandbox.js');
+        const queueDir = await sandbox.ensureQueueWorktree();
+        const ls = await sandbox.runCmd('git', ['ls-files'], { cwd: queueDir, timeoutMs: 15000 });
+        const repoTree = (ls && ls.ok ? String(ls.stdout || '') : '')
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        let existingFeatureSample = '';
+        try {
+          const samplePath = repoTree.find((f) => /^src\/features\/[^/]+\.js$/.test(f));
+          if (samplePath) {
+            existingFeatureSample = (await fsp.readFile(path.join(queueDir, samplePath), 'utf8')).slice(0, 4000);
+          }
+        } catch {}
+
+        const draft = await withTimeout(
+          helper.draftFeature({
+            task: structuredClone(task),
+            repoTree: repoTree.join('\n'),
+            existingFeatureSample,
+          }),
+          150000,
+          'helper timeout'
+        );
+        const files = draft && draft.files;
+        if (!files || typeof files !== 'object' || Array.isArray(files)) {
+          return res.status(502).json({ error: 'AI helper returned no files' });
+        }
+        const paths = Object.keys(files);
+        if (!paths.length || paths.length > 15) {
+          return res.status(422).json({ error: 'AI helper returned an invalid number of files' });
+        }
+        const allowed = Array.isArray(task.allowedFiles) ? task.allowedFiles : [];
+        const clean = {};
+        let total = 0;
+        for (const rawPath of paths) {
+          if (typeof files[rawPath] !== 'string') {
+            return res.status(422).json({ error: `AI helper returned non-text content for ${rawPath}` });
+          }
+          const norm = rawPath.replace(/\\/g, '/').replace(/^\.\//, '');
+          if (!norm || norm.startsWith('/') || norm.includes('..') || /^[A-Za-z]:/.test(norm) || norm.includes('\0')) {
+            return res.status(422).json({ error: `AI helper tried to write an unsafe path: ${rawPath}` });
+          }
+          const allowedMatch = allowed.some((g) => globMatch(g, norm));
+          if (!allowedMatch) {
+            return res.status(422).json({ error: `AI helper wrote outside allowed files: ${norm}` });
+          }
+          if (isForbiddenPath(norm)) {
+            return res.status(422).json({ error: `AI helper tried to touch a protected file: ${norm}` });
+          }
+          total += Buffer.byteLength(files[rawPath], 'utf8');
+          if (total > 300 * 1024) {
+            return res.status(422).json({ error: 'AI helper output is too large' });
+          }
+          clean[norm] = files[rawPath];
+        }
+
+        // Prepare temp clone of the bare repo, on the student's task branch.
+        const helperRoot = path.join(CONFIG.dataDir, 'work');
+        await fsp.mkdir(helperRoot, { recursive: true });
+        workDir = path.join(helperRoot, `helper-${task.id}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`);
+        const repoPosix = toGitPath(CONFIG.repoDir);
+        const clone = await sandbox.runCmd('git', ['clone', '--quiet', repoPosix, workDir], { timeoutMs: 60000 });
+        if (!clone || !clone.ok) {
+          throw new Error('Failed to prepare helper workspace');
+        }
+        const branch = task.branch;
+        const fetch = await sandbox.runCmd('git', ['fetch', '--quiet', 'origin', branch], { cwd: workDir, timeoutMs: 30000 });
+        const hasBranch = !!(fetch && fetch.ok);
+        const co = hasBranch
+          ? await sandbox.runCmd('git', ['checkout', '--quiet', '-B', branch, 'FETCH_HEAD'], { cwd: workDir, timeoutMs: 30000 })
+          : await sandbox.runCmd('git', ['checkout', '--quiet', '-b', branch], { cwd: workDir, timeoutMs: 30000 });
+        if (!co || !co.ok) throw new Error(`Failed to checkout branch ${branch}`);
+
+        for (const p of Object.keys(clean)) {
+          const full = path.join(workDir, p);
+          await fsp.mkdir(path.dirname(full), { recursive: true });
+          await fsp.writeFile(full, clean[p], 'utf8');
+        }
+
+        // Syntax-check generated JS before committing.
+        for (const p of Object.keys(clean).filter((f) => /\.(m?js|cjs)$/.test(f))) {
+          const chk = await sandbox.runCmd(process.execPath, ['--check', p], { cwd: workDir, timeoutMs: 15000 });
+          if (!chk || !chk.ok) {
+            const detail = String((chk && (chk.stderr || chk.stdout)) || '').slice(0, 500);
+            return res.status(422).json({ error: `AI helper produced invalid JavaScript in ${p}`, detail });
+          }
+        }
+
+        await sandbox.runCmd('git', ['add', '-A'], { cwd: workDir, timeoutMs: 30000 });
+        const status = await sandbox.runCmd('git', ['status', '--porcelain'], { cwd: workDir, timeoutMs: 15000 });
+        if (!status || !status.ok || !String(status.stdout || '').trim()) {
+          return res.status(422).json({ error: 'AI helper produced no changes' });
+        }
+        const safeName = String(student.name || 'student').replace(/["<>]/g, '');
+        const commit = await sandbox.runCmd(
+          'git',
+          [
+            '-c', `user.name=${safeName}`,
+            '-c', `user.email=${student.id}@vibeclass.local`,
+            'commit', '--quiet', '-m', `AI helper: ${task.title}`,
+          ],
+          { cwd: workDir, timeoutMs: 30000 }
+        );
+        if (!commit || !commit.ok) throw new Error('Failed to commit helper changes');
+        const rev = await sandbox.runCmd('git', ['rev-parse', 'HEAD'], { cwd: workDir, timeoutMs: 15000 });
+        const sha = String((rev && rev.stdout) || '').trim();
+        if (!sha) throw new Error('Failed to resolve commit sha');
+        const push = await sandbox.runCmd(
+          'git',
+          ['push', '--quiet', '--force', repoPosix, `HEAD:refs/heads/${branch}`],
+          { cwd: workDir, timeoutMs: 60000 }
+        );
+        if (!push || !push.ok) throw new Error('Failed to push helper commit');
+
+        const fileList = Object.keys(clean);
+        await mutate((state) => {
+          const st = Object.values(state.students || {}).find((s) => s.id === student.id);
+          if (st) st.helpers = (Number(st.helpers) || 0) + 1;
+          addActivity(state, {
+            type: 'push',
+            text: `🤖 AI helper drafted ${fileList.length} file(s) for "${task.title}" (${student.name})`,
+            student: student.name,
+            taskId: task.id,
+            level: 'fun',
+          });
+        });
+        await notifyBranchPush(student, branch, sha);
+        toast(`🤖 AI helper pushed a draft for "${task.title}"`, 'fun', {
+          student: student.name,
+          taskId: task.id,
+        });
+        return res.json({
+          ok: true,
+          files: fileList,
+          pushedSha: sha,
+          branch,
+          notes: (draft && draft.notes) || '',
+          source: (draft && draft.source) || 'llm',
+        });
+      } catch (err) {
+        helperLastRun.delete(student.id);
+        const msg = String((err && err.message) || err);
+        if (msg.includes('LLM_UNAVAILABLE')) {
+          return res.status(503).json({
+            error: 'AI helper is unavailable right now (no LLM configured). Keep coding — you got this!',
+          });
+        }
+        if (/timeout/i.test(msg)) {
+          return res.status(504).json({ error: 'AI helper timed out — try again' });
+        }
+        return res.status(500).json({ error: msg.slice(0, 300) || 'AI helper failed' });
+      } finally {
+        if (workDir) {
+          try {
+            await fsp.rm(workDir, { recursive: true, force: true });
+          } catch {}
+        }
+      }
+    })
+  );
+
+  api.get('/me', (req, res) => {
+    const auth = studentAuth(req);
+    if (!auth) return res.status(401).json({ error: 'Student token required' });
+    const st = auth.student;
+    const task =
+      getState().tasks.find(
+        (t) => t.claimedBy === st.id && ['claimed', 'submitted', 'gating', 'rejected'].includes(t.status)
+      ) || null;
+    return res.json({
+      student: {
+        id: st.id,
+        name: st.name,
+        color: st.color,
+        points: Number(st.points) || 0,
+        completed: Number(st.completed) || 0,
+        helpers: Number(st.helpers) || 0,
+      },
+      task,
+    });
+  });
+
+  // ----- Teacher -----------------------------------------------------------
+
+  api.post(
+    '/teacher/login',
+    h(async (req, res) => {
+      const pin = req.body && req.body.pin;
+      const expected = String(getState().session.teacherPin || '');
+      if (typeof pin === 'string' || typeof pin === 'number') {
+        if (safeEqual(String(pin), expected)) {
+          return res.json({ token: getTeacherToken() });
+        }
+      }
+      return res.status(401).json({ error: 'Invalid PIN' });
+    })
+  );
+
+  api.post(
+    '/teacher/goal',
+    h(async (req, res) => {
+      if (!requireTeacher(req, res)) return;
+      const goal = req.body && typeof req.body.goal === 'string' ? req.body.goal.trim() : '';
+      if (!goal) return res.status(400).json({ error: 'goal is required' });
+      let main;
+      try {
+        main = await loadMod('./agents/main-agent.js');
+        if (typeof main.decomposeGoal !== 'function') throw new Error('missing decomposeGoal');
+      } catch {
+        return res.status(503).json({ error: 'Main agent is unavailable' });
+      }
+
+      let repoFiles = [];
+      let existingSample = '';
+      try {
+        const sandbox = await loadMod('./sandbox.js');
+        const dir = await sandbox.ensureQueueWorktree();
+        const ls = await sandbox.runCmd('git', ['ls-files'], { cwd: dir, timeoutMs: 15000 });
+        if (ls && ls.ok) {
+          repoFiles = String(ls.stdout || '')
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+        }
+        const samplePath = repoFiles.find((f) => /^src\/features\/[^/]+\.js$/.test(f));
+        if (samplePath) existingSample = (await fsp.readFile(path.join(dir, samplePath), 'utf8')).slice(0, 3000);
+      } catch {}
+
+      const st = getState();
+      const nextSprint = (Number(st.session.sprint.number) || 0) + 1;
+      let result;
+      try {
+        result = await withTimeout(
+          main.decomposeGoal({
+            goal,
+            studentCount: Object.keys(st.students || {}).length,
+            existingTasks: structuredClone(st.tasks),
+            sprintNumber: nextSprint,
+            repoFiles,
+            existingFeatureSample: existingSample,
+          }),
+          120000,
+          'main agent timeout'
+        );
+      } catch (err) {
+        return res.status(502).json({ error: `Main agent failed: ${String((err && err.message) || err).slice(0, 200)}` });
+      }
+      const raw = Array.isArray(result && result.tasks) ? result.tasks : [];
+
+      let tasks;
+      try {
+        tasks = await mutate((state) => {
+          state.session.goal = goal;
+          const made = [];
+          const existingTitles = new Set(state.tasks.map((t) => slugify(t.title)));
+          for (const t of raw.slice(0, 12)) {
+            if (!t || !String(t.title || '').trim()) continue;
+            const slug = slugify(t.slug || t.title);
+            if (existingTitles.has(slug)) continue;
+            existingTitles.add(slug);
+            made.push(
+              makeTask(state, {
+                ...t,
+                sprint: (Number(state.session.sprint.number) || 0) + 1,
+                createdBy: 'main-agent',
+                createdText: 'Planned by main agent',
+              })
+            );
+          }
+          addActivity(state, {
+            type: 'system',
+            text: `🎯 Goal set: ${goal.slice(0, 120)} — ${made.length} task(s) planned`,
+            level: 'fun',
+          });
+          return made;
+        });
+      } catch {
+        return res.status(500).json({ error: 'Failed to save planned tasks' });
+      }
+      toast(`✨ Main agent planned ${tasks.length} task${tasks.length === 1 ? '' : 's'}`, 'good');
+      return res.json({
+        tasks,
+        source: (result && result.source) || 'heuristic',
+        note: (result && result.note) || '',
+      });
+    })
+  );
+
+  api.post(
+    '/teacher/tasks',
+    h(async (req, res) => {
+      if (!requireTeacher(req, res)) return;
+      const b = req.body || {};
+      const title = typeof b.title === 'string' ? b.title.trim() : '';
+      if (!title) return res.status(400).json({ error: 'title is required' });
+      const task = await mutate((state) => {
+        const t = makeTask(state, {
+          title,
+          description: typeof b.description === 'string' ? b.description : '',
+          acceptance: Array.isArray(b.acceptance) ? b.acceptance.map(String) : undefined,
+          allowedFiles: Array.isArray(b.allowedFiles) ? b.allowedFiles.map(String) : undefined,
+          points: b.points,
+          difficulty: b.difficulty,
+          sprint: (Number(state.session.sprint.number) || 0) + 1,
+          createdBy: 'teacher',
+          createdText: 'Created by teacher',
+        });
+        addActivity(state, {
+          type: 'system',
+          text: `📌 Teacher added task "${t.title}" (+${t.points} pts)`,
+          taskId: t.id,
+          level: 'info',
+        });
+        return t;
+      });
+      return res.json({ task });
+    })
+  );
+
+  api.delete(
+    '/teacher/tasks/:id',
+    h(async (req, res) => {
+      if (!requireTeacher(req, res)) return;
+      const id = taskIdParam(req);
+      if (!id) return res.status(400).json({ error: 'Invalid task id' });
+      const outcome = await mutate((state) => {
+        const idx = state.tasks.findIndex((t) => t.id === id);
+        if (idx < 0) return { status: 404, error: 'Task not found' };
+        const task = state.tasks[idx];
+        if (task.status !== 'backlog') {
+          return { status: 409, error: 'Only backlog tasks can be deleted' };
+        }
+        state.tasks.splice(idx, 1);
+        addActivity(state, {
+          type: 'system',
+          text: `🗑️ Teacher removed task "${task.title}"`,
+          level: 'info',
+        });
+        return { status: 200 };
+      });
+      if (outcome.status !== 200) return res.status(outcome.status).json({ error: outcome.error });
+      return res.json({ ok: true });
+    })
+  );
+
+  api.post(
+    '/teacher/tasks/:id/release',
+    h(async (req, res) => {
+      if (!requireTeacher(req, res)) return;
+      const id = taskIdParam(req);
+      if (!id) return res.status(400).json({ error: 'Invalid task id' });
+      const outcome = await mutate((state) => {
+        const task = state.tasks.find((t) => t.id === id);
+        if (!task) return { status: 404, error: 'Task not found' };
+        if (task.status === 'merged') return { status: 409, error: 'Merged tasks cannot be released' };
+        const now = Date.now();
+        task.status = 'backlog';
+        task.claimedBy = null;
+        task.claimedAt = null;
+        task.history.push({ ts: now, event: 'released', text: 'Force-released by teacher' });
+        addActivity(state, {
+          type: 'release',
+          text: `↩️ Teacher released "${task.title}"`,
+          taskId: task.id,
+          level: 'info',
+        });
+        return { status: 200, task };
+      });
+      if (outcome.status !== 200) return res.status(outcome.status).json({ error: outcome.error });
+      toast(`↩️ "${outcome.task.title}" is back in the backlog`, 'info');
+      return res.json({ ok: true, task: outcome.task });
+    })
+  );
+
+  api.post(
+    '/teacher/sprint/start',
+    h(async (req, res) => {
+      if (!requireTeacher(req, res)) return;
+      const result = await startSprint({ by: 'teacher' });
+      if (!result.ok) return res.status(409).json({ error: result.error || 'Cannot start sprint' });
+      return res.json({ ok: true });
+    })
+  );
+
+  api.post('/teacher/sprint/pause', (req, res) => {
+    if (!requireTeacher(req, res)) return;
+    pauseSprint();
+    return res.json({ ok: true });
+  });
+
+  api.post('/teacher/sprint/resume', (req, res) => {
+    if (!requireTeacher(req, res)) return;
+    resumeSprint();
+    return res.json({ ok: true });
+  });
+
+  api.post('/teacher/sprint/extend', (req, res) => {
+    if (!requireTeacher(req, res)) return;
+    const sec = Number(req.body && req.body.sec);
+    if (!Number.isFinite(sec) || sec <= 0) return res.status(400).json({ error: 'sec must be a positive number' });
+    extendSprint(sec);
+    return res.json({ ok: true });
+  });
+
+  api.post(
+    '/teacher/sprint/end',
+    h(async (req, res) => {
+      if (!requireTeacher(req, res)) return;
+      await endSprintNow();
+      return res.json({ ok: true });
+    })
+  );
+
+  api.post(
+    '/teacher/config',
+    h(async (req, res) => {
+      if (!requireTeacher(req, res)) return;
+      const b = req.body || {};
+      const out = await mutate((state) => {
+        const sp = state.session.sprint;
+        if (b.durationSec != null) {
+          const d = Number(b.durationSec);
+          if (Number.isFinite(d) && d >= 10 && d <= 7200) sp.durationSec = Math.round(d);
+        }
+        if (b.breakSec != null) {
+          const d = Number(b.breakSec);
+          if (Number.isFinite(d) && d >= 5 && d <= 600) sp.breakSec = Math.round(d);
+        }
+        if (typeof b.autoNext === 'boolean') sp.autoNext = b.autoNext;
+        if (typeof b.aiReview === 'boolean') sp.aiReview = b.aiReview;
+        return {
+          durationSec: sp.durationSec,
+          breakSec: sp.breakSec,
+          autoNext: sp.autoNext,
+          aiReview: sp.aiReview,
+        };
+      });
+      return res.json({ ok: true, sprint: out });
+    })
+  );
+
+  api.post(
+    '/teacher/review',
+    h(async (req, res) => {
+      if (!requireTeacher(req, res)) return;
+      const summary = await runManagerReview();
+      return res.json({ summary });
+    })
+  );
+
+  api.post(
+    '/teacher/rollback',
+    h(async (req, res) => {
+      if (!requireTeacher(req, res)) return;
+      const sha = req.body && typeof req.body.sha === 'string' ? req.body.sha.trim() : '';
+      if (!sha) return res.status(400).json({ error: 'sha is required' });
+      try {
+        const deploy = await loadMod('./deploy.js');
+        if (typeof deploy.rollback !== 'function') throw new Error('missing rollback');
+        const result = await deploy.rollback(sha);
+        return res.json(result && typeof result === 'object' ? result : { ok: false, error: 'rollback failed' });
+      } catch {
+        return res.status(503).json({ error: 'Deploy module unavailable' });
+      }
+    })
+  );
+
+  api.post(
+    '/teacher/reset',
+    h(async (req, res) => {
+      if (!requireTeacher(req, res)) return;
+      await resetSession();
+      return res.json({ ok: true });
+    })
+  );
+
+  api.post(
+    '/teacher/students/:id/kick',
+    h(async (req, res) => {
+      if (!requireTeacher(req, res)) return;
+      const sid = String(req.params.id || '');
+      if (!sid) return res.status(400).json({ error: 'Invalid student id' });
+      const outcome = await mutate((state) => {
+        let token = null;
+        for (const [tok, st] of Object.entries(state.students || {})) {
+          if (st && st.id === sid) {
+            token = tok;
+            break;
+          }
+        }
+        if (!token) return { status: 404, error: 'Student not found' };
+        const st = state.students[token];
+        const now = Date.now();
+        for (const task of state.tasks) {
+          if (task.claimedBy === sid && task.status !== 'merged') {
+            task.status = 'backlog';
+            task.claimedBy = null;
+            task.claimedAt = null;
+            task.history.push({ ts: now, event: 'released', text: `Released (${st.name} left)` });
+          }
+        }
+        delete state.students[token];
+        addActivity(state, {
+          type: 'system',
+          text: `👋 ${st.name} was removed from the session`,
+          level: 'warn',
+        });
+        return { status: 200, name: st.name };
+      });
+      if (outcome.status !== 200) return res.status(outcome.status).json({ error: outcome.error });
+      return res.json({ ok: true });
+    })
+  );
+
+  api.use((req, res) => {
+    res.status(404).json({ error: 'Not found' });
+  });
+
+  router.use('/api', api);
+
+  // ----- Git smart HTTP ----------------------------------------------------
+
+  router.use('/git', (req, res) => {
+    try {
+      handleGit(req, res);
+    } catch {
+      try {
+        if (!res.headersSent) res.status(500).send('git error');
+        else res.end();
+      } catch {}
+    }
+  });
+
+  // ----- Live preview ------------------------------------------------------
+
+  router.use('/live', (req, res) => {
+    loadMod('./deploy.js')
+      .then((deploy) => {
+        if (typeof deploy.serveLive !== 'function') throw new Error('serveLive missing');
+        deploy.serveLive(req, res);
+      })
+      .catch(() => {
+        if (!res.headersSent) res.status(404).type('text/plain').send('Live preview is not available yet');
+      });
+  });
+
+  // ----- Static dashboard --------------------------------------------------
+
+  router.use(
+    express.static(CONFIG.webDir, {
+      index: 'index.html',
+      extensions: ['html'],
+      fallthrough: true,
+      redirect: false,
+    })
+  );
+
+  const webIndex = path.join(CONFIG.webDir, 'index.html');
+  router.use((req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    if (req.path.startsWith('/api/')) return next();
+    if (req.path.startsWith('/git/') || req.path.startsWith('/live/')) return next();
+    if (fs.existsSync(webIndex)) {
+      return res.sendFile(webIndex, (err) => {
+        if (err) next();
+      });
+    }
+    return res.status(404).type('text/plain').send('VibeClass web dashboard not built yet');
+  });
+
+  // Final error handler — every failure becomes JSON (never crashes the server).
+  // eslint-disable-next-line no-unused-vars
+  router.use((err, req, res, next) => {
+    try {
+      const status = Number(err && (err.status || err.statusCode)) || 500;
+      const isParse = err && (err.type === 'entity.parse.failed' || err instanceof SyntaxError);
+      const message = isParse
+        ? 'Invalid JSON body'
+        : String((err && err.message) || 'Internal server error').slice(0, 300);
+      if (!res.headersSent) {
+        res.status(isParse ? 400 : status >= 400 && status < 600 ? status : 500).json({ error: message });
+      } else {
+        try {
+          res.end();
+        } catch {}
+      }
+    } catch {
+      try {
+        if (!res.headersSent) res.status(500).end();
+      } catch {}
+    }
+  });
+
+  return router;
+}
