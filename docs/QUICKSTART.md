@@ -41,17 +41,17 @@ set TEACHER_PIN=246810 && npm start
 $env:TEACHER_PIN="246810"; npm start
 ```
 
-- If `TEACHER_PIN` is **not** set, the server uses the PIN persisted in `data/state.json`, or generates a random 6-digit PIN on the very first run, writes it to `data/pin.txt`, and prints it once to the console (`Teacher PIN: 482913`).
-- The PIN is printed on every boot in the server log. Don't screen-share that terminal.
-- `npm run dev` is the same as `npm start`.
+- If `TEACHER_PIN` is **not** set, the server uses the PIN persisted in `data/state.json`, or generates a random 6-digit PIN on the very first run, writes it to `data/pin.txt` (mode `0600`), and prints it **once** to the console (`Teacher PIN: 482913`). Later boots print only *"Teacher PIN: unchanged — see data/pin.txt or TEACHER_PIN (not printed again)"*; with `TEACHER_PIN` set they print that the env var is in use and never echo the value.
+- `npm run dev` is the same as `npm start`. Other scripts: `npm test` (integration suite), `npm run test:e2e`, `npm run test:git`, `npm run reset-demo` (wipes the runtime data dir to a clean demo state; refuses while a server is listening on the port).
+- All env vars are documented in `.env.example` (`PORT`, `HOST`, `PUBLIC_URL`, `TEACHER_PIN`, `SPRINT_SEC`, `VC_MAX_STUDENTS`, `VC_DATA_DIR`, `LLM_*`). Copy it to `.env` for reference — the server does not auto-load `.env`, so export the values in your shell (or your process manager).
 
 ### Step 3 — open the dashboard (10 s)
 
-The server prints:
+The server prints (first run with a generated PIN):
 
 ```text
 VibeClass running at http://localhost:4321
-Teacher PIN: 246810
+Teacher PIN: 482913  (generated on first run — saved to data/pin.txt, printed once)
 ```
 
 Open **http://localhost:4321** in a browser on the teacher laptop.
@@ -163,5 +163,7 @@ Teacher controls: **⏸ Pause**, **▶ Resume**, **＋1 min**, **⏹ End now** (
 | AI helper: `unavailable right now (no LLM configured)` (503) | No LLM provider and no `hermes` CLI on the server. Keep coding manually. |
 | `git push` rejected after the timer hit 0:00 | Sprint is frozen. Wait for the next sprint and submit then. |
 | Port 4321 already in use | `PORT=4322 npm start` on the server (students then use `http://<ip>:4322`). |
+| Forgot the teacher PIN | Read `data/pin.txt` on the server, or restart with `TEACHER_PIN=<new pin> npm start`. To start a completely fresh demo, stop the server and run `npm run reset-demo` (wipes state, git repo, previews; a new PIN is generated and printed once). |
+| `Too many requests — try again in Ns` (429) | Per-IP/per-student rate limit (join, claim, release, helper, teacher login, git push). Wait for the `Retry-After` seconds. |
 
 More: [README](../README.md) · [API](API.md) · [SECURITY](SECURITY.md) · [SYNC-STRATEGY](SYNC-STRATEGY.md)

@@ -19,6 +19,27 @@ export function safePath(url) {
   return noQuery.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 200) || '/';
 }
 
+/**
+ * Strip credential material from a log line: URL userinfo, Authorization-style
+ * Bearer/Basic values, and token/pin/password query/body params.
+ */
+export function redactSecrets(input) {
+  return String(input == null ? '' : input)
+    .replace(/\/\/[^/@\s:]+(?::[^/@\s]*)?@/g, '//***@') // http://user:token@host
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9+/=._~-]+/gi, '$1 ***')
+    .replace(/([?&](?:token|studentToken|teacherToken|pin|password|pass|key|apiKey|api_key)=)[^&\s"'`]+/gi, '$1***')
+    .replace(/(\b(?:x-student-token|x-teacher-token|authorization|teacherPin|apiKey|api_key|password)\b\s*[:=]\s*)"?[^\s",}]+/gi, '$1***');
+}
+
+const pendingWrites = new Set();
+
+/** Resolve once every queued log write has hit disk (call before process.exit). */
+export async function flushLogs() {
+  try {
+    await Promise.allSettled([...pendingWrites]);
+  } catch {}
+}
+
 function appendLine(line) {
   if (fileDisabled) return;
   try {
@@ -30,14 +51,17 @@ function appendLine(line) {
       size = 0;
     }
     if (size >= MAX_LOG_BYTES) return;
-    fsp.appendFile(f, `${line}\n`, 'utf8').catch(() => {});
+    const p = fsp.appendFile(f, `${line}\n`, 'utf8').catch(() => {});
+    pendingWrites.add(p);
+    p.finally(() => pendingWrites.delete(p));
   } catch {
     fileDisabled = true;
   }
 }
 
 export function logEvent(level, msg) {
-  const line = `${new Date().toISOString()} [${String(level || 'info').toUpperCase()}] ${String(msg == null ? '' : msg).replace(/[\r\n]+/g, ' ').slice(0, 600)}`;
+  const body = redactSecrets(String(msg == null ? '' : msg).replace(/[\r\n]+/g, ' ')).slice(0, 600);
+  const line = `${new Date().toISOString()} [${String(level || 'info').toUpperCase()}] ${body}`;
   try {
     console.log(line);
   } catch {}

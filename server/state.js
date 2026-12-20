@@ -248,13 +248,19 @@ export async function initStore() {
   const envPin = CONFIG.teacherPin ? String(CONFIG.teacherPin).trim() : '';
   if (envPin) {
     state.session.teacherPin = envPin;
+    state.session._pinSource = 'env';
+    delete state.session._pinGenerated;
   } else if (!state.session.teacherPin || typeof state.session.teacherPin !== 'string') {
     const pin = String(crypto.randomInt(100000, 1000000));
     state.session.teacherPin = pin;
     state.session._pinGenerated = true;
+    state.session._pinSource = 'generated';
     try {
       await fsp.writeFile(path.join(CONFIG.dataDir, 'pin.txt'), `${pin}\n`, { encoding: 'utf8', mode: 0o600 });
     } catch {}
+  } else {
+    state.session._pinSource = 'state';
+    delete state.session._pinGenerated;
   }
 
   version += 1;
@@ -277,6 +283,31 @@ export function getStateVersion() {
   return version;
 }
 
+/**
+ * Invalidate the cached public snapshot after a synchronous mutation of the live
+ * state object (e.g. pause/resume/extend adjust sprint fields before the queued
+ * mutate() persists them). Callers still call mutate(() => {}) to persist.
+ */
+export function invalidateSnapshot() {
+  version += 1;
+  snapCache = null;
+}
+
+/** Enforce collection caps regardless of which module pushed the entries. */
+function trimCollections(st) {
+  if (!st) return;
+  if (Array.isArray(st.activity) && st.activity.length > 300) {
+    st.activity.splice(0, st.activity.length - 300);
+  }
+  if (Array.isArray(st.tasks)) {
+    for (const t of st.tasks) {
+      if (t && Array.isArray(t.history) && t.history.length > MAX_HISTORY) {
+        t.history.splice(0, t.history.length - MAX_HISTORY);
+      }
+    }
+  }
+}
+
 export function mutate(fn) {
   const run = chain.then(async () => {
     if (!state) throw new Error('Store not initialized — call initStore() first');
@@ -285,6 +316,9 @@ export function mutate(fn) {
       result = await fn(state);
     } finally {
       // Invalidate the snapshot cache even if fn threw mid-mutation.
+      try {
+        trimCollections(state);
+      } catch {}
       version += 1;
       snapCache = null;
     }

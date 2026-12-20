@@ -1,5 +1,5 @@
 // VibeClass — sprint phase machine (lobby → sprint → freeze → review → between).
-import { getState, mutate, addActivity, slugify, makeTask, transitionTask, addHistory } from './state.js';
+import { getState, mutate, addActivity, slugify, makeTask, transitionTask, addHistory, invalidateSnapshot } from './state.js';
 import { broadcastState, toast } from './events.js';
 
 let ticker = null;
@@ -55,8 +55,8 @@ export function stopSprints() {
   ticker = null;
 }
 
-/** autoNext may only start a sprint when there is work to do or people to do it. */
-function canAutoStart(state) {
+/** autoNext may only start a sprint when there is work to do or people to do it (item 19). */
+export function canAutoStart(state) {
   try {
     const students = Object.keys(state.students || {}).length;
     const backlog = (state.tasks || []).filter((t) => t && t.status === 'backlog').length;
@@ -117,7 +117,7 @@ async function onSprintTimeUp() {
       return true;
     });
     if (did) {
-      toast('⏰ Time! Freeze', 'warn');
+      toast('⏰ Time! Freeze', 'warn', { sound: 'freeze', phase: 'freeze' });
       broadcastState();
     }
   } catch {
@@ -162,7 +162,7 @@ async function onFreezeEnd() {
       return true;
     });
     if (!entered) return;
-    toast('🧑‍⚖️ Managers reviewing…', 'info');
+    toast('🧑‍⚖️ Managers reviewing…', 'info', { sound: 'review', phase: 'review' });
     broadcastState();
 
     // Drain the merge queue (bounded wait) before judging stragglers.
@@ -179,12 +179,18 @@ async function onFreezeEnd() {
       for (const task of state.tasks) {
         if (!task) continue;
         if (task.status === 'claimed' || task.status === 'rejected') {
+          const wasRejected = task.status === 'rejected';
           if (!transitionTask(task, 'backlog').ok) {
             task.status = 'backlog';
             task.claimedBy = null;
             task.claimedAt = null;
           }
-          addHistory(task, { event: 'released', text: 'Released at freeze (not submitted)' });
+          addHistory(task, {
+            event: 'released',
+            text: wasRejected
+              ? 'Carried over to backlog at sprint freeze (was rejected, not merged)'
+              : 'Released at freeze (not submitted)',
+          });
         } else if (
           (task.status === 'submitted' || task.status === 'gating') &&
           task.submission &&
@@ -244,7 +250,11 @@ async function onFreezeEnd() {
         level: 'good',
       });
     });
-    toast(breakMs === 0 ? '▶️ Next sprint starting' : '☕ Between sprints', 'info');
+    toast(
+      breakMs === 0 ? '▶️ Next sprint starting' : '☕ Between sprints',
+      'info',
+      { sound: breakMs === 0 ? 'go' : 'break', phase: 'between' }
+    );
     broadcastState();
   } catch {
   } finally {
@@ -280,7 +290,7 @@ export async function startSprint({ by = 'teacher' } = {}) {
       return { ok: true, number: sp.number };
     });
     if (result.ok) {
-      toast(`🚀 Sprint ${result.number} started!`, 'good');
+      toast(`🚀 Sprint ${result.number} started!`, 'good', { sound: 'go', phase: 'sprint' });
       broadcastState();
     }
     return result.ok ? { ok: true } : { ok: false, error: result.error };
@@ -297,8 +307,9 @@ export function pauseSprint() {
   const remaining = Math.max(0, Number(sp.endsAt) - Date.now());
   sp.remainingMs = remaining;
   sp.endsAt = null;
+  invalidateSnapshot();
   mutate(() => {}).catch(() => {});
-  toast('⏸️ Sprint paused', 'warn');
+  toast('⏸️ Sprint paused', 'warn', { sound: 'pause' });
 }
 
 export function resumeSprint() {
@@ -307,8 +318,9 @@ export function resumeSprint() {
   const remaining = Math.max(0, Number(sp.remainingMs) || 0);
   sp.remainingMs = null;
   sp.endsAt = Date.now() + remaining;
+  invalidateSnapshot();
   mutate(() => {}).catch(() => {});
-  toast('▶️ Sprint resumed', 'info');
+  toast('▶️ Sprint resumed', 'info', { sound: 'resume' });
 }
 
 export function extendSprint(sec) {
@@ -325,8 +337,9 @@ export function extendSprint(sec) {
     applied = true;
   }
   if (!applied) return;
+  invalidateSnapshot();
   mutate(() => {}).catch(() => {});
-  toast(`⏱️ Added ${clamped}s`, 'info');
+  toast(`⏱️ Added ${clamped}s`, 'info', { sound: 'extend' });
 }
 
 export async function endSprintNow() {
@@ -345,7 +358,7 @@ export async function endSprintNow() {
       return true;
     });
     if (did) {
-      toast('⏰ Time! Freeze', 'warn');
+      toast('⏰ Time! Freeze', 'warn', { sound: 'freeze', phase: 'freeze' });
       broadcastState();
     }
   } catch {}
@@ -365,6 +378,50 @@ function normalizeNewTask(t) {
     points: Number.isFinite(Number(t.points)) ? Number(t.points) : undefined,
     difficulty: ['easy', 'medium', 'hard'].includes(t.difficulty) ? t.difficulty : 'medium',
     slug,
+  };
+}
+
+/** Per-sprint recap: merged count, points awarded, top student (item 45). */
+function computeSprintRecap(state, sp, sprintNumber, summary) {
+  const sprintStart = Number(sp.startedAt) || 0;
+  const merged = [];
+  for (const t of state.tasks || []) {
+    if (!t || t.status !== 'merged') continue;
+    const history = Array.isArray(t.history) ? t.history : [];
+    let mergedTs = 0;
+    for (const h of history) {
+      if (h && h.event === 'merged') mergedTs = Math.max(mergedTs, Number(h.ts) || 0);
+    }
+    const belongs = sprintStart > 0 ? mergedTs >= sprintStart : Number(t.sprint) === sprintNumber;
+    if (belongs) merged.push(t);
+  }
+  let pointsAwarded = 0;
+  const byStudent = new Map();
+  for (const t of merged) {
+    const pts = Number(t.points) || 0;
+    pointsAwarded += pts;
+    if (!t.claimedBy) continue;
+    const cur = byStudent.get(t.claimedBy) || { id: t.claimedBy, name: t.claimedBy, points: 0, tasks: 0 };
+    cur.points += pts;
+    cur.tasks += 1;
+    byStudent.set(t.claimedBy, cur);
+  }
+  const students = Object.values(state.students || {});
+  for (const entry of byStudent.values()) {
+    const s = students.find((x) => x && x.id === entry.id);
+    if (s && s.name) entry.name = s.name;
+  }
+  const topStudent =
+    [...byStudent.values()].sort(
+      (a, b) => b.points - a.points || b.tasks - a.tasks || String(a.name).localeCompare(String(b.name))
+    )[0] || null;
+  return {
+    sprint: sprintNumber,
+    mergedCount: merged.length,
+    pointsAwarded,
+    topStudent,
+    mergedTasks: merged.slice(-20).map((t) => ({ id: t.id, title: t.title, points: Number(t.points) || 0, studentId: t.claimedBy || null })),
+    at: summary.at,
   };
 }
 
@@ -421,6 +478,9 @@ export async function runManagerReview() {
       await mutate((state) => {
         if (epoch !== sessionEpoch) return;
         const sp = state.session.sprint;
+        try {
+          summary.recap = computeSprintRecap(state, sp, sprintNumber, summary);
+        } catch {}
         sp.reviewSummary = summary;
         state.session.lastReview = summary;
         const existingSlugs = new Set(state.tasks.map((t) => slugify(t.title)));
@@ -440,7 +500,7 @@ export async function runManagerReview() {
           level: 'good',
         });
       });
-      toast(`📝 Sprint ${sprintNumber} review ready`, 'good');
+      toast(`📝 Sprint ${sprintNumber} review ready`, 'good', { sound: 'review' });
       broadcastState();
     } catch {}
     return summary;

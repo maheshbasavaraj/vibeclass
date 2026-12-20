@@ -258,40 +258,167 @@ setSubmissionHandler(handleBranchPush);
 // Router
 // ---------------------------------------------------------------------------
 
+const API_ROUTE_TABLE = [
+  ['GET', '/health'],
+  ['GET', '/state'],
+  ['GET', '/tasks'],
+  ['GET', '/leaderboard'],
+  ['POST', '/join'],
+  ['GET', '/tasks/:id/brief'],
+  ['POST', '/tasks/:id/claim'],
+  ['POST', '/tasks/:id/release'],
+  ['POST', '/tasks/:id/spawn-helper'],
+  ['GET', '/me'],
+  ['POST', '/teacher/login'],
+  ['POST', '/teacher/goal'],
+  ['POST', '/teacher/tasks'],
+  ['DELETE', '/teacher/tasks/:id'],
+  ['POST', '/teacher/tasks/:id/release'],
+  ['POST', '/teacher/sprint/start'],
+  ['POST', '/teacher/sprint/pause'],
+  ['POST', '/teacher/sprint/resume'],
+  ['POST', '/teacher/sprint/extend'],
+  ['POST', '/teacher/sprint/end'],
+  ['POST', '/teacher/config'],
+  ['POST', '/teacher/review'],
+  ['POST', '/teacher/rollback'],
+  ['POST', '/teacher/reset'],
+  ['POST', '/teacher/students/:id/kick'],
+];
+
+const API_ROUTES = API_ROUTE_TABLE.map(([method, pattern]) => {
+  const re = new RegExp(
+    `^${pattern
+      .split('/')
+      .map((seg) => (seg.startsWith(':') ? '[^/]+' : seg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+      .join('/')}/?$`
+  );
+  return { method, re };
+});
+
+const MAX_API_BODY_BYTES = 256 * 1024;
+
+function clientIp(req) {
+  const addr = (req.socket && req.socket.remoteAddress) || (req.connection && req.connection.remoteAddress) || 'unknown';
+  return String(addr).replace(/^::ffff:/, '');
+}
+
 export function createRoutes() {
   const router = express.Router();
+
+  // Structured access log (item 24): method, path without query (no tokens), status, ms.
+  router.use((req, res, next) => {
+    const startedAt = process.hrtime.bigint();
+    res.on('finish', () => {
+      try {
+        const ms = Number(process.hrtime.bigint() - startedAt) / 1e6;
+        logRequest(req.method, req.originalUrl || req.url, res.statusCode, ms);
+      } catch {}
+    });
+    next();
+  });
+
   const api = express.Router();
-  api.use(express.json({ limit: '2mb' }));
+
+  // Body-size + content-type guard for every mutating API call (item 6).
+  api.use((req, res, next) => {
+    const method = String(req.method || 'GET').toUpperCase();
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return next();
+    const lenRaw = req.headers && req.headers['content-length'];
+    const len = Number(lenRaw);
+    if (Number.isFinite(len) && len > MAX_API_BODY_BYTES) {
+      try { res.set('Connection', 'close'); } catch {}
+      return res.status(413).json({ error: 'Request body too large (max 256KB)' });
+    }
+    const ct = String((req.headers && req.headers['content-type']) || '').trim();
+    const hasBody = (Number.isFinite(len) && len > 0) || !!(req.headers && req.headers['transfer-encoding']);
+    if (ct) {
+      if (!/^application\/(?:[\w.+-]+\+)?json(?:\s*;|$)/i.test(ct)) {
+        return res.status(415).json({ error: 'Content-Type must be application/json' });
+      }
+    } else if (hasBody) {
+      return res.status(415).json({ error: 'Content-Type must be application/json' });
+    }
+    return next();
+  });
+
+  api.use(express.json({ limit: '256kb' }));
 
   const h = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
   const helperLastRun = new Map();
 
+  /** Token-bucket rate limit (item 5). Returns true when the response was already sent. */
+  function limited(res, key, opts) {
+    const r = takeToken(key, opts);
+    if (r.ok) return false;
+    try { res.set('Retry-After', String(r.retryAfterSec)); } catch {}
+    res.status(429).json({ error: `Too many requests — try again in ${r.retryAfterSec}s` });
+    return true;
+  }
+
   // ----- Public ------------------------------------------------------------
 
-  api.get('/health', (req, res) => {
-    const st = getState();
-    const snap = publicSnapshot();
-    res.json({
-      ok: true,
-      phase: st.session.sprint.phase,
-      live: snap.live,
-      sprint: st.session.sprint.number,
-      serverNow: Date.now(),
-    });
-  });
+  api.get(
+    '/health',
+    h(async (req, res) => {
+      const st = getState();
+      const snap = publicSnapshot();
+      const live = snap.live || { sha: null, deployedAt: 0, url: '/live/' };
+      const mem = process.memoryUsage();
+      const uptimeSec = process.uptime();
+      res.json({
+        ok: true,
+        phase: st.session.sprint.phase,
+        live,
+        liveSha: live.sha || null,
+        sprint: st.session.sprint.number,
+        queue: Number(snap.queue) || 0,
+        students: Array.isArray(snap.students) ? snap.students.length : 0,
+        uptimeSec: Math.round(uptimeSec),
+        uptimeMs: Math.round(uptimeSec * 1000),
+        memoryMB: Math.round((mem.rss / 1048576) * 10) / 10,
+        serverNow: Date.now(),
+      });
+    })
+  );
 
-  api.get('/state', (req, res) => {
-    res.json(publicSnapshot());
-  });
+  api.get(
+    '/state',
+    h(async (req, res) => {
+      res.json(publicSnapshot());
+    })
+  );
+
+  api.get(
+    '/tasks',
+    h(async (req, res) => {
+      const snap = publicSnapshot();
+      res.json({ tasks: snap.tasks, count: snap.tasks.length, queue: snap.queue, serverNow: snap.serverNow });
+    })
+  );
+
+  api.get(
+    '/leaderboard',
+    h(async (req, res) => {
+      const snap = publicSnapshot();
+      const leaderboard = (snap.leaderboard || []).map((row, i) => ({ rank: i + 1, ...row }));
+      res.json({ leaderboard, updatedAt: snap.serverNow });
+    })
+  );
 
   api.post(
     '/join',
     h(async (req, res) => {
+      if (limited(res, `join:${clientIp(req)}`, { capacity: 10, refillPerSec: 0.5 })) return;
       const name = req.body && req.body.name;
       if (typeof name !== 'string' || !name.trim()) {
         return res.status(400).json({ error: 'name is required' });
       }
-      const { student, token } = await createStudent(name);
+      const clean = sanitizeName(name);
+      if (clean.length < NAME_MIN) {
+        return res.status(400).json({ error: `name must be ${NAME_MIN}-${NAME_MAX} characters` });
+      }
+      const { student, token } = await createStudent(clean);
       await mutate((state) => {
         const st = state.students[token];
         addActivity(state, {
@@ -319,38 +446,41 @@ export function createRoutes() {
     })
   );
 
-  api.get('/tasks/:id/brief', (req, res) => {
-    const id = taskIdParam(req);
-    if (!id) return res.status(400).json({ error: 'Invalid task id' });
-    const task = getState().tasks.find((t) => t.id === id);
-    if (!task) return res.status(404).json({ error: 'Task not found' });
-    const lines = [
-      `Task #${task.id} — ${task.title}`,
-      `Branch: ${task.branch}`,
-      `Points: ${task.points}  |  Difficulty: ${task.difficulty}  |  Status: ${task.status}`,
-      '',
-      task.description || '(no description)',
-      '',
-      'Acceptance criteria:',
-      ...(task.acceptance && task.acceptance.length
-        ? task.acceptance.map((a) => `  - [ ] ${a}`)
-        : ['  (none specified)']),
-      '',
-      'Allowed files:',
-      ...(task.allowedFiles || []).map((f) => `  - ${f}`),
-      '',
-      'Workflow:',
-      `  1) node vibe.mjs start --task ${task.id}`,
-      '  2) edit the allowed files (keep exports: id, title, mount)',
-      '  3) node scripts/build.mjs && node --test test/',
-      '  4) node vibe.mjs submit -m "describe your change"',
-      '',
-      'The gate runs: scope check → syntax → build → tests → AI review → merge → deploy.',
-      '',
-    ];
-    res.set('Content-Type', 'text/plain; charset=utf-8');
-    return res.send(lines.join('\n'));
-  });
+  api.get(
+    '/tasks/:id/brief',
+    h(async (req, res) => {
+      const id = taskIdParam(req);
+      if (!id) return res.status(400).json({ error: 'Invalid task id' });
+      const task = getState().tasks.find((t) => t.id === id);
+      if (!task) return res.status(404).json({ error: 'Task not found' });
+      const lines = [
+        `Task #${task.id} — ${task.title}`,
+        `Branch: ${task.branch}`,
+        `Points: ${task.points}  |  Difficulty: ${task.difficulty}  |  Status: ${task.status}`,
+        '',
+        task.description || '(no description)',
+        '',
+        'Acceptance criteria:',
+        ...(task.acceptance && task.acceptance.length
+          ? task.acceptance.map((a) => `  - [ ] ${a}`)
+          : ['  (none specified)']),
+        '',
+        'Allowed files:',
+        ...(task.allowedFiles || []).map((f) => `  - ${f}`),
+        '',
+        'Workflow:',
+        `  1) node vibe.mjs start --task ${task.id}`,
+        '  2) edit the allowed files (keep exports: id, title, mount)',
+        '  3) node scripts/build.mjs && node --test test/*.test.mjs',
+        '  4) node vibe.mjs submit -m "describe your change"',
+        '',
+        'The gate runs: scope check → syntax → build → tests → AI review → merge → deploy.',
+        '',
+      ];
+      res.set('Content-Type', 'text/plain; charset=utf-8');
+      return res.send(lines.join('\n'));
+    })
+  );
 
   api.post(
     '/tasks/:id/claim',
@@ -359,6 +489,7 @@ export function createRoutes() {
       if (!auth) return res.status(401).json({ error: 'Student token required' });
       const id = taskIdParam(req);
       if (!id) return res.status(400).json({ error: 'Invalid task id' });
+      if (limited(res, `claim:${auth.student.id}`, { capacity: 8, refillPerSec: 0.5 })) return;
       const token = auth.token;
       let outcome;
       try {
@@ -383,10 +514,10 @@ export function createRoutes() {
             return { status: 409, error: `You already have an active task (#${active.id} ${active.title})` };
           }
           const now = Date.now();
-          task.status = 'claimed';
+          const moved = transitionTask(task, 'claimed', { event: 'claimed', text: `Claimed by ${st.name}` });
+          if (!moved.ok) return { status: 409, error: `Task is not available (${moved.error})` };
           task.claimedBy = st.id;
           task.claimedAt = now;
-          task.history.push({ ts: now, event: 'claimed', text: `Claimed by ${st.name}` });
           addActivity(state, {
             type: 'claim',
             text: `✋ ${st.name} claimed "${task.title}" (+${task.points} pts)`,
@@ -415,6 +546,7 @@ export function createRoutes() {
       if (!auth) return res.status(401).json({ error: 'Student token required' });
       const id = taskIdParam(req);
       if (!id) return res.status(400).json({ error: 'Invalid task id' });
+      if (limited(res, `release:${auth.student.id}`, { capacity: 10, refillPerSec: 0.5 })) return;
       const token = auth.token;
       let outcome;
       try {
@@ -431,10 +563,10 @@ export function createRoutes() {
             return { status: 409, error: 'Your submission is being gated — wait for the verdict' };
           }
           const now = Date.now();
-          task.status = 'backlog';
+          const moved = transitionTask(task, 'backlog', { event: 'released', text: `Released by ${st.name}` });
+          if (!moved.ok) return { status: 409, error: `Task cannot be released (${moved.error})` };
           task.claimedBy = null;
           task.claimedAt = null;
-          task.history.push({ ts: now, event: 'released', text: `Released by ${st.name}` });
           addActivity(state, {
             type: 'release',
             text: `↩️ ${st.name} released "${task.title}"`,
@@ -460,6 +592,7 @@ export function createRoutes() {
       const student = auth.student;
       const id = taskIdParam(req);
       if (!id) return res.status(400).json({ error: 'Invalid task id' });
+      if (limited(res, `helper:${student.id}`, { capacity: 6, refillPerSec: 0.05 })) return;
       const st0 = getState();
       const task = st0.tasks.find((t) => t.id === id);
       if (!task) return res.status(404).json({ error: 'Task not found' });
@@ -646,32 +779,36 @@ export function createRoutes() {
     })
   );
 
-  api.get('/me', (req, res) => {
-    const auth = studentAuth(req);
-    if (!auth) return res.status(401).json({ error: 'Student token required' });
-    const st = auth.student;
-    const task =
-      getState().tasks.find(
-        (t) => t.claimedBy === st.id && ['claimed', 'submitted', 'gating', 'rejected'].includes(t.status)
-      ) || null;
-    return res.json({
-      student: {
-        id: st.id,
-        name: st.name,
-        color: st.color,
-        points: Number(st.points) || 0,
-        completed: Number(st.completed) || 0,
-        helpers: Number(st.helpers) || 0,
-      },
-      task,
-    });
-  });
+  api.get(
+    '/me',
+    h(async (req, res) => {
+      const auth = studentAuth(req);
+      if (!auth) return res.status(401).json({ error: 'Student token required' });
+      const st = auth.student;
+      const task =
+        getState().tasks.find(
+          (t) => t.claimedBy === st.id && ['claimed', 'submitted', 'gating', 'rejected'].includes(t.status)
+        ) || null;
+      return res.json({
+        student: {
+          id: st.id,
+          name: st.name,
+          color: st.color,
+          points: Number(st.points) || 0,
+          completed: Number(st.completed) || 0,
+          helpers: Number(st.helpers) || 0,
+        },
+        task,
+      });
+    })
+  );
 
   // ----- Teacher -----------------------------------------------------------
 
   api.post(
     '/teacher/login',
     h(async (req, res) => {
+      if (limited(res, `tlogin:${clientIp(req)}`, { capacity: 10, refillPerSec: 0.2 })) return;
       const pin = req.body && req.body.pin;
       const expected = String(getState().session.teacherPin || '');
       if (typeof pin === 'string' || typeof pin === 'number') {
@@ -815,7 +952,10 @@ export function createRoutes() {
         if (idx < 0) return { status: 404, error: 'Task not found' };
         const task = state.tasks[idx];
         if (task.status !== 'backlog') {
-          return { status: 409, error: 'Only backlog tasks can be deleted' };
+          try {
+            logEvent('warn', `task_delete_refused task=${task.id} status=${task.status}`);
+          } catch {}
+          return { status: 409, error: `Only backlog tasks can be deleted (task is ${task.status})` };
         }
         state.tasks.splice(idx, 1);
         addActivity(state, {
@@ -840,11 +980,10 @@ export function createRoutes() {
         const task = state.tasks.find((t) => t.id === id);
         if (!task) return { status: 404, error: 'Task not found' };
         if (task.status === 'merged') return { status: 409, error: 'Merged tasks cannot be released' };
-        const now = Date.now();
-        task.status = 'backlog';
+        const moved = transitionTask(task, 'backlog', { event: 'released', text: 'Force-released by teacher' });
+        if (!moved.ok) return { status: 409, error: `Task cannot be released (${moved.error})` };
         task.claimedBy = null;
         task.claimedAt = null;
-        task.history.push({ ts: now, event: 'released', text: 'Force-released by teacher' });
         addActivity(state, {
           type: 'release',
           text: `↩️ Teacher released "${task.title}"`,
@@ -869,25 +1008,34 @@ export function createRoutes() {
     })
   );
 
-  api.post('/teacher/sprint/pause', (req, res) => {
-    if (!requireTeacher(req, res)) return;
-    pauseSprint();
-    return res.json({ ok: true });
-  });
+  api.post(
+    '/teacher/sprint/pause',
+    h(async (req, res) => {
+      if (!requireTeacher(req, res)) return;
+      pauseSprint();
+      return res.json({ ok: true });
+    })
+  );
 
-  api.post('/teacher/sprint/resume', (req, res) => {
-    if (!requireTeacher(req, res)) return;
-    resumeSprint();
-    return res.json({ ok: true });
-  });
+  api.post(
+    '/teacher/sprint/resume',
+    h(async (req, res) => {
+      if (!requireTeacher(req, res)) return;
+      resumeSprint();
+      return res.json({ ok: true });
+    })
+  );
 
-  api.post('/teacher/sprint/extend', (req, res) => {
-    if (!requireTeacher(req, res)) return;
-    const sec = Number(req.body && req.body.sec);
-    if (!Number.isFinite(sec) || sec <= 0) return res.status(400).json({ error: 'sec must be a positive number' });
-    extendSprint(sec);
-    return res.json({ ok: true });
-  });
+  api.post(
+    '/teacher/sprint/extend',
+    h(async (req, res) => {
+      if (!requireTeacher(req, res)) return;
+      const sec = Number(req.body && req.body.sec);
+      if (!Number.isFinite(sec) || sec <= 0) return res.status(400).json({ error: 'sec must be a positive number' });
+      extendSprint(sec);
+      return res.json({ ok: true });
+    })
+  );
 
   api.post(
     '/teacher/sprint/end',
@@ -911,7 +1059,7 @@ export function createRoutes() {
         }
         if (b.breakSec != null) {
           const d = Number(b.breakSec);
-          if (Number.isFinite(d) && d >= 5 && d <= 600) sp.breakSec = Math.round(d);
+          if (Number.isFinite(d) && d >= 0 && d <= 600) sp.breakSec = Math.round(d);
         }
         if (typeof b.autoNext === 'boolean') sp.autoNext = b.autoNext;
         if (typeof b.aiReview === 'boolean') sp.aiReview = b.aiReview;
@@ -980,10 +1128,12 @@ export function createRoutes() {
         const now = Date.now();
         for (const task of state.tasks) {
           if (task.claimedBy === sid && task.status !== 'merged') {
-            task.status = 'backlog';
-            task.claimedBy = null;
-            task.claimedAt = null;
-            task.history.push({ ts: now, event: 'released', text: `Released (${st.name} left)` });
+            if (!transitionTask(task, 'backlog').ok) {
+              task.status = 'backlog';
+              task.claimedBy = null;
+              task.claimedAt = null;
+            }
+            addHistory(task, { event: 'released', text: `Released (${st.name} left)` });
           }
         }
         delete state.students[token];
@@ -999,8 +1149,19 @@ export function createRoutes() {
     })
   );
 
+  // Unknown /api/* paths → JSON 404; known path with the wrong method → JSON 405 (item 7).
   api.use((req, res) => {
-    res.status(404).json({ error: 'Not found' });
+    const p = req.path || '/';
+    const allowed = new Set();
+    for (const r of API_ROUTES) {
+      if (r.re.test(p)) allowed.add(r.method);
+    }
+    if (allowed.size) {
+      const allowHeader = [...allowed, 'OPTIONS'].join(', ');
+      try { res.set('Allow', allowHeader); } catch {}
+      return res.status(405).json({ error: `Method ${String(req.method || '').toUpperCase()} not allowed for ${safePath(req.originalUrl || p)}` });
+    }
+    return res.status(404).json({ error: 'Not found' });
   });
 
   router.use('/api', api);
@@ -1009,6 +1170,21 @@ export function createRoutes() {
 
   router.use('/git', (req, res) => {
     try {
+      // Throttle pushes (item 5: submit path) per client IP — generous burst for a classroom.
+      const u = String(req.originalUrl || req.url || '');
+      if (String(req.method || '').toUpperCase() === 'POST' && /git-receive-pack(?:\?|$|\/)/.test(u)) {
+        const r = takeToken(`gitpush:${clientIp(req)}`, { capacity: 20, refillPerSec: 0.5 });
+        if (!r.ok) {
+          try {
+            res.statusCode = 429;
+            res.setHeader('Retry-After', String(r.retryAfterSec));
+            res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-store');
+            res.end('Too many pushes — slow down and try again shortly.\n');
+          } catch {}
+          return;
+        }
+      }
       handleGit(req, res);
     } catch {
       try {
@@ -1061,11 +1237,24 @@ export function createRoutes() {
     try {
       const status = Number(err && (err.status || err.statusCode)) || 500;
       const isParse = err && (err.type === 'entity.parse.failed' || err instanceof SyntaxError);
-      const message = isParse
-        ? 'Invalid JSON body'
-        : String((err && err.message) || 'Internal server error').slice(0, 300);
+      const isTooLarge = err && (err.type === 'entity.too.large' || status === 413);
+      const isCharset = err && (err.type === 'charset.unsupported' || err.type === 'encoding.unsupported');
+      let code = 500;
+      let message = String((err && err.message) || 'Internal server error').slice(0, 300);
+      if (isParse) {
+        code = 400;
+        message = 'Invalid JSON body';
+      } else if (isTooLarge) {
+        code = 413;
+        message = 'Request body too large (max 256KB)';
+      } else if (isCharset) {
+        code = 415;
+        message = 'Unsupported request encoding';
+      } else if (status >= 400 && status < 600) {
+        code = status;
+      }
       if (!res.headersSent) {
-        res.status(isParse ? 400 : status >= 400 && status < 600 ? status : 500).json({ error: message });
+        res.status(code).json({ error: message });
       } else {
         try {
           res.end();

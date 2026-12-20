@@ -1,6 +1,6 @@
 # VibeClass HTTP API
 
-Base URL: `http://<host>:4321` (default port `4321`, env `PORT`). Everything under `/api/*` speaks JSON; errors are always `{ "error": "message" }` with a matching HTTP status. Unknown `/api/*` routes return `404 {"error":"Not found"}`.
+Base URL: `http://<host>:4321` (default port `4321`, env `PORT`). Everything under `/api/*` speaks JSON; errors are always `{ "error": "message" }` with a matching HTTP status. Unknown `/api/*` routes return `404 {"error":"Not found"}`; a known path called with the wrong method returns `405 {"error":"Method … not allowed for …"}` with an `Allow` header. Mutating `/api/*` requests must send `Content-Type: application/json` (otherwise `415`) and are capped at 256 KB (otherwise `413`).
 
 - [Authentication](#authentication)
 - [Public endpoints](#public-endpoints)
@@ -21,7 +21,7 @@ Three kinds of caller:
 |---|---|---|
 | **Student** | Header `x-student-token: <token>` (or `?token=<token>` query, or `{"token":"<token>"}` in a JSON body, or `Authorization: Bearer <token>`). | The 24-hex-char token is issued by `POST /api/join` and is embedded in the git clone URL (`http://<studentId>:<token>@host:port/git/class.git`). `vibe.mjs` reads it from `git remote get-url origin` and always sends `x-student-token`. |
 | **Teacher** | Header `x-teacher-token: <teacherToken>` or `Authorization: Bearer <teacherToken>`. | The teacher token is returned by `POST /api/teacher/login` (body `{ "pin": "..." }`). A student token is **not** accepted as a teacher token. |
-| **Anonymous** | None. | `GET /api/health`, `GET /api/state`, `POST /api/join`, `GET /api/tasks/:id/brief`, the dashboard, `/live/*` and WebSocket "spectator" connections. |
+| **Anonymous** | None. | `GET /api/health`, `GET /api/state`, `GET /api/tasks`, `GET /api/leaderboard`, `POST /api/join`, `GET /api/tasks/:id/brief`, the dashboard, `/live/*` and WebSocket "spectator" connections. |
 
 Examples below assume:
 
@@ -39,7 +39,7 @@ TT=<your teacher token>                 # exported from POST /api/teacher/login
 
 ### `GET /api/health`
 
-Liveness + sprint phase. No auth.
+Liveness + detail for the dashboard and ops scripts. No auth. Includes sprint phase/number, the live sha, queue depth, student count, server uptime and RSS memory.
 
 ```bash
 curl -s $BASE/api/health
@@ -50,7 +50,13 @@ curl -s $BASE/api/health
   "ok": true,
   "phase": "between",
   "live": { "sha": "a5e7a43…", "deployedAt": 1797735920664, "url": "/live/?v=a5e7a4320419…" },
+  "liveSha": "a5e7a4320419…",
   "sprint": 1,
+  "queue": 0,
+  "students": 14,
+  "uptimeSec": 3600,
+  "uptimeMs": 3600000,
+  "memoryMB": 78.4,
   "serverNow": 1797736074730
 }
 ```
@@ -86,9 +92,38 @@ curl -s $BASE/api/state
 
 `activity` is the last 80 events. `remainingMs` is computed from `serverNow`; while paused it is the stored remainder.
 
+### `GET /api/tasks`
+
+The task list (same `Task` objects as `state.tasks`), plus queue depth. No auth. Handy for the dashboard and external agents that only want tasks.
+
+```bash
+curl -s $BASE/api/tasks
+```
+
+```json
+{ "tasks": [ /* Task objects */ ], "count": 3, "queue": 0, "serverNow": 1797736074730 }
+```
+
+### `GET /api/leaderboard`
+
+Students sorted by points, then merged count, with 1-based `rank`. No auth.
+
+```bash
+curl -s $BASE/api/leaderboard
+```
+
+```json
+{
+  "leaderboard": [
+    { "rank": 1, "id": "s6", "name": "Bhav2", "color": "#facc15", "points": 20, "completed": 1, "taskId": null, "taskTitle": null }
+  ],
+  "updatedAt": 1797736074730
+}
+```
+
 ### `POST /api/join`
 
-Create a student and get a token. Body `{ "name": "Asha" }` (trimmed, control chars stripped, capped at 40 chars; duplicate names get a ` 2` suffix).
+Create a student and get a token. Body `{ "name": "Asha" }`. The name is trimmed, control/zero-width chars are stripped, whitespace collapsed, and the result must be 2–32 chars; duplicate names get a ` 2`, ` 3`, … suffix. Rate-limited per IP (see [Rate limits](#rate-limits)); when the class is full (`VC_MAX_STUDENTS`, default 80) the response is `429 {"error":"Class is full (N students max)"}`.
 
 ```bash
 curl -s -X POST $BASE/api/join -H 'content-type: application/json' -d '{"name":"Asha"}'
@@ -106,7 +141,7 @@ curl -s -X POST $BASE/api/join -H 'content-type: application/json' -d '{"name":"
 }
 ```
 
-`400 {"error":"name is required"}` when the name is missing/blank. The host/port in the URLs come from the request's `Host` header.
+`400 {"error":"name is required"}` when the name is missing/blank, `400 {"error":"name must be 2-32 characters"}` when it is too short after sanitising, `429` when the class is full or you are joining too fast. The host/port in the URLs come from the request's `Host` header.
 
 ### `GET /api/tasks/:id/brief`
 
@@ -197,14 +232,14 @@ Every teacher endpoint below needs `-H "x-teacher-token: $TT"` (or `Authorizatio
 |---|---|---|---|
 | `POST /api/teacher/goal` | `{ "goal": "study timer with flashcards" }` | `{ tasks:[Task…], source:"llm"\|"heuristic", note }` | Main agent decomposes the goal and appends the new tasks to the backlog. `400 goal is required`. May take up to ~2 min with an LLM; `502`/`503` on agent failure. |
 | `POST /api/teacher/tasks` | `{ title, description?, acceptance?:string[], allowedFiles?:string[], points?, difficulty? }` | `{ task }` | Manual task. `title` required. |
-| `DELETE /api/teacher/tasks/:id` | — | `{ ok:true }` | Only `backlog` tasks: `409 Only backlog tasks can be deleted`. |
+| `DELETE /api/teacher/tasks/:id` | — | `{ ok:true }` | Only `backlog` tasks: `409 Only backlog tasks can be deleted (task is <status>)`; refusals are logged with the task id and status. |
 | `POST /api/teacher/tasks/:id/release` | — | `{ ok:true, task }` | Force-release any task not `merged`. |
-| `POST /api/teacher/sprint/start` | — | `{ ok:true }` | `409` if a sprint is already running (`Cannot start sprint`). |
+| `POST /api/teacher/sprint/start` | — | `{ ok:true }` | `409 A sprint is already running` during `sprint`/`freeze`; `409 Manager review is in progress` during `review`; auto-start is skipped when there are no students and no backlog tasks. |
 | `POST /api/teacher/sprint/pause` | — | `{ ok:true }` | Freezes the countdown; `remainingMs` is preserved. |
 | `POST /api/teacher/sprint/resume` | — | `{ ok:true }` | |
-| `POST /api/teacher/sprint/extend` | `{ "sec": 60 }` | `{ ok:true }` | Positive seconds; `400 sec must be a positive number`. |
+| `POST /api/teacher/sprint/extend` | `{ "sec": 60 }` | `{ ok:true }` | Positive seconds; each call is clamped to at most 3600 s; `400 sec must be a positive number`. |
 | `POST /api/teacher/sprint/end` | — | `{ ok:true }` | Jumps straight to `freeze`. |
-| `POST /api/teacher/config` | `{ durationSec?, breakSec?, autoNext?, aiReview? }` | `{ ok:true, sprint:{durationSec, breakSec, autoNext, aiReview} }` | `durationSec` clamped to 10–7200, `breakSec` to 5–600. |
+| `POST /api/teacher/config` | `{ durationSec?, breakSec?, autoNext?, aiReview? }` | `{ ok:true, sprint:{durationSec, breakSec, autoNext, aiReview} }` | `durationSec` clamped to 10–7200, `breakSec` to 0–600 (`0` skips the break and, with `autoNext`, starts the next sprint immediately). |
 | `POST /api/teacher/review` | — | `{ summary }` | Runs the manager review now (also runs automatically in `review`). |
 | `POST /api/teacher/rollback` | `{ "sha": "<deployed sha>" }` | `{ ok, … }` | Points `/live/` back at an earlier deployed build. |
 | `POST /api/teacher/reset` | — | `{ ok:true }` | Clears tasks/activity/points and returns to `lobby`; students are kept. |
@@ -263,18 +298,40 @@ The socket is used by the dashboard to keep the timer, board and activity live; 
 
 ---
 
+## Rate limits
+
+In-memory token buckets (lazy refill, no timers), keyed by client IP or student id. A rejected call gets `429 {"error":"Too many requests — try again in Ns"}` with a `Retry-After` header.
+
+| Action | Key | Burst capacity | Refill | Notes |
+|---|---|---|---|---|
+| `POST /api/join` | client IP | 10 | 0.5 / s | A whole class joining from one NAT/proxy shares the bucket. |
+| `POST /api/tasks/:id/claim` | student id | 8 | 0.5 / s | One active task per student is still enforced inside a single state mutation. |
+| `POST /api/tasks/:id/release` | student id | 10 | 0.5 / s | |
+| `POST /api/tasks/:id/spawn-helper` | student id | 6 | 0.05 / s | Layers on the 90 s per-student AI-helper cooldown. |
+| `POST /api/teacher/login` | client IP | 10 | 0.2 / s | Slows PIN guessing; still choose a strong `TEACHER_PIN`. |
+| `git-receive-pack` (push) | client IP | 20 | 0.5 / s | Plain-text `429` with `Retry-After`. |
+
+## Logging and secrets
+
+Every request is logged to `server.log` as `<iso> METHOD <path-without-query> <status> <ms>` — query strings are stripped so `?token=` never reaches the log. Event log lines pass through a redactor that masks URL userinfo (`http://***@host`), `Bearer`/`Basic` values, and `token`/`pin`/`password`/`x-teacher-token`/`x-student-token`-style fields. The teacher PIN is never written to `server.log` (see [SECURITY](SECURITY.md)).
+
+---
+
 ## Status codes
 
 | Code | Meaning in VibeClass |
 |---|---|
 | `200` | OK |
-| `400` | Bad input (`name is required`, `Invalid task id`, `Invalid JSON body`, `sec must be a positive number`) |
+| `400` | Bad input (`name is required`, `name must be 2-32 characters`, `Invalid task id`, `Invalid JSON body`, `sec must be a positive number`) |
 | `401` | Missing/invalid student token or teacher token/PIN |
 | `403` | Valid student, but not allowed (`You can only release your own task`, helper on someone else's task, push to `main`) |
 | `404` | Unknown task, student, or `/api/*` route |
-| `409` | State conflict (sprint not running, task not in backlog, already has an active task, task gated/merged) |
+| `405` | Known `/api/*` path called with the wrong method (JSON error + `Allow` header) |
+| `409` | State conflict (sprint not running, task not in backlog, already has an active task, task gated/merged, invalid transition) |
+| `413` | Request body larger than 256 KB |
+| `415` | Non-JSON `Content-Type` on a mutating `/api/*` request |
 | `422` | AI helper produced invalid/unsafe/out-of-scope output |
-| `429` | AI helper cooldown |
+| `429` | Rate limit, AI helper cooldown, or class full (see `Retry-After`) |
 | `500` | Unexpected server error (handler trapped; process stays up) |
 | `502` / `503` / `504` | Agent unavailable/failed/timed out |
 

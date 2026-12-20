@@ -135,6 +135,8 @@ node vibe.mjs status                  # watch the gate
 
 Full walkthroughs: [docs/QUICKSTART.md](docs/QUICKSTART.md).
 
+**Scripts & env:** `npm start` / `npm run dev` (server), `npm test` (`node --test test/`, self-contained integration suites on temp data dirs and free ports), `npm run test:e2e`, `npm run test:git`, `npm run reset-demo` (wipes `data/` runtime state after confirming no server is listening on the port). No `TEACHER_PIN` set? The first run generates a random 6-digit PIN, saves it to `data/pin.txt` and prints it once. All env vars (`PORT`, `HOST`, `TEACHER_PIN`, `VC_DATA_DIR`, `VC_MAX_STUDENTS`, `LLM_*`, …) are documented in [`.env.example`](.env.example).
+
 ---
 
 ## Repository layout
@@ -150,8 +152,9 @@ vibeclass/
     AGENTS.md             Rules for student AI agents
     test/                 node:test suite (contract, manifest, sample features, CLI helpers)
   docs/                   CONTRACT, SYNC-STRATEGY, QUICKSTART, API, SECURITY, IMPROVEMENTS
-  test/                   Integration tests (owned by the parent repo)
-  data/                   Runtime state (gitignored): state.json, git/class.git, live/, work/
+  test/                   Integration tests (e2e + git-server suites, self-contained temp data dirs)
+  .env.example            Every supported env var with comments
+  data/                   Runtime state (gitignored): state.json (+ .bak1..3), pin.txt, queue.json, git/class.git, live/, work/
 ```
 
 Requirements: **Node 24** (ESM everywhere). Runtime deps: `express` and `ws` in the root; the `template/` app and CLI have **zero** dependencies. Templates and CLI run on plain Node built-ins; no build step for `web/`.

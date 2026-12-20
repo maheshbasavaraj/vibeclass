@@ -4,31 +4,31 @@ Generated after the first verified end-to-end run (claim → implement → submi
 
 ## R — Server correctness & robustness (1-25)
 
-- [ ] 1. Add GET /api/tasks (state.tasks snapshot) — dashboard and external agents currently 404.
-- [ ] 2. Add GET /api/leaderboard sorted by points + merged count.
-- [ ] 3. Join: sanitize + length-cap student names (trim, strip control chars, 2-32 chars, dedupe).
-- [ ] 4. Join: cap total students (e.g. 80) and reject with clean 429 when full.
-- [ ] 5. Rate-limit join + claim + submit endpoints per IP/token (simple token bucket).
-- [ ] 6. Body-size + content-type guard on every POST (reject >256KB, non-JSON).
-- [ ] 7. Unknown /api/* route returns JSON 404 (already does) + method mismatch returns 405 JSON.
-- [ ] 8. Wrap every route handler in an async error trap so a throw never kills the process.
-- [ ] 9. State file: write atomic tmp+rename; keep last 3 backups; recover from corrupt state.json.
-- [ ] 10. Persist merge queue (pending jobs) to data/queue.json so restart resumes pending gates.
-- [ ] 11. Serialize queue drain across restarts: on boot re-enqueue pending jobs and mark running ones failed.
-- [ ] 12. Graceful shutdown: SIGINT/SIGTERM -> stop timers, finalize state, exit 0.
-- [ ] 13. Global uncaughtException / unhandledRejection handlers that log and keep serving.
-- [ ] 14. WS heartbeat (ping/pong every 25s) to drop dead peers; auto-free sockets on error.
-- [ ] 15. WS broadcast throttle/coalesce (≤10 Hz) and skip identical snapshots.
-- [ ] 16. /api/health detail: uptime, queue depth, live sha, sprint phase, student count, memory MB.
-- [ ] 17. Sprint timer: guard against double-start, clamp extend to <= 3600s, never negative remaining.
-- [ ] 18. Sprint end -> review always produces a reviewSummary even with no LLM (heuristic).
-- [ ] 19. autoNext loop: never start a new sprint when there are 0 backlog tasks and 0 students (avoid infinite churn).
-- [ ] 20. Task state machine: validate transitions (backlog→claimed→submitted→gating→merged|rejected) centrally.
-- [ ] 21. Claim race: verify single active task per student inside one mutate(); reject stale token.
-- [ ] 22. Release endpoint: only owner or teacher; release during any phase; log history entry.
-- [ ] 23. Task delete: refuse when claimed/merged; log reason.
-- [ ] 24. Structured request log (method, path, status, ms) to server.log, no secrets.
-- [ ] 25. Secret hygiene: never log tokens/PIN; redact Authorization in logs.
+- [x] 1. Add GET /api/tasks (state.tasks snapshot) — dashboard and external agents currently 404.
+- [x] 2. Add GET /api/leaderboard sorted by points + merged count.
+- [x] 3. Join: sanitize + length-cap student names (trim, strip control chars, 2-32 chars, dedupe).
+- [x] 4. Join: cap total students (e.g. 80) and reject with clean 429 when full.
+- [x] 5. Rate-limit join + claim + submit endpoints per IP/token (simple token bucket).
+- [x] 6. Body-size + content-type guard on every POST (reject >256KB, non-JSON).
+- [x] 7. Unknown /api/* route returns JSON 404 (already does) + method mismatch returns 405 JSON.
+- [x] 8. Wrap every route handler in an async error trap so a throw never kills the process.
+- [x] 9. State file: write atomic tmp+rename; keep last 3 backups; recover from corrupt state.json.
+- [x] 10. Persist merge queue (pending jobs) to data/queue.json so restart resumes pending gates.
+- [x] 11. Serialize queue drain across restarts: on boot re-enqueue pending jobs and mark running ones failed.
+- [x] 12. Graceful shutdown: SIGINT/SIGTERM -> stop timers, finalize state, exit 0.
+- [x] 13. Global uncaughtException / unhandledRejection handlers that log and keep serving.
+- [x] 14. WS heartbeat (ping/pong every 25s) to drop dead peers; auto-free sockets on error.
+- [x] 15. WS broadcast throttle/coalesce (≤10 Hz) and skip identical snapshots.
+- [x] 16. /api/health detail: uptime, queue depth, live sha, sprint phase, student count, memory MB.
+- [x] 17. Sprint timer: guard against double-start, clamp extend to <= 3600s, never negative remaining.
+- [x] 18. Sprint end -> review always produces a reviewSummary even with no LLM (heuristic).
+- [x] 19. autoNext loop: never start a new sprint when there are 0 backlog tasks and 0 students (avoid infinite churn).
+- [x] 20. Task state machine: validate transitions (backlog→claimed→submitted→gating→merged|rejected) centrally.
+- [x] 21. Claim race: verify single active task per student inside one mutate(); reject stale token.
+- [x] 22. Release endpoint: only owner or teacher; release during any phase; log history entry.
+- [x] 23. Task delete: refuse when claimed/merged; log reason.
+- [x] 24. Structured request log (method, path, status, ms) to server.log, no secrets.
+- [x] 25. Secret hygiene: never log tokens/PIN; redact Authorization in logs.
 
 ## G — Git & gate pipeline (26-40)
 
@@ -50,14 +50,14 @@ Generated after the first verified end-to-end run (claim → implement → submi
 
 ## S — Sprint + manager review (41-48)
 
-- [ ] 41. Manager review: generate 2-3 new tasks per sprint from remaining goal + merged features, avoid duplicates.
-- [ ] 42. Manager review: carry over rejected tasks to backlog with reason.
-- [ ] 43. Sprint phase transitions emit fun system toasts (freeze, review, break, go) + sound cue names.
-- [ ] 44. Review summary persisted in state.session.lastReview for dashboard recap panel.
-- [ ] 45. Sprint recap: per-sprint merged count, points awarded, top student.
-- [ ] 46. Pause/resume adjusts endsAt correctly; extend adds to endsAt.
-- [ ] 47. Break phase optional; breakSec=0 skips straight to next sprint.
-- [ ] 48. Sprint number increments only on real start; reset clears everything cleanly.
+- [x] 41. Manager review: generate 2-3 new tasks per sprint from remaining goal + merged features, avoid duplicates.
+- [x] 42. Manager review: carry over rejected tasks to backlog with reason.
+- [x] 43. Sprint phase transitions emit fun system toasts (freeze, review, break, go) + sound cue names.
+- [x] 44. Review summary persisted in state.session.lastReview for dashboard recap panel.
+- [x] 45. Sprint recap: per-sprint merged count, points awarded, top student.
+- [x] 46. Pause/resume adjusts endsAt correctly; extend adds to endsAt.
+- [x] 47. Break phase optional; breakSec=0 skips straight to next sprint.
+- [x] 48. Sprint number increments only on real start; reset clears everything cleanly.
 
 ## D — Dashboard & fun UX (49-65)
 
@@ -97,16 +97,16 @@ Generated after the first verified end-to-end run (claim → implement → submi
 
 ## O — Ops, docs, security (79-88)
 
-- [ ] 79. README.md: what it is, quickstart, architecture diagram, roles, links to docs.
-- [ ] 80. docs/QUICKSTART.md: teacher 5-minute setup + student 60-second start.
-- [ ] 81. docs/API.md: every endpoint with auth + sample curl.
-- [ ] 82. docs/SECURITY.md: tokens, PIN, LAN exposure, what is NOT protected.
-- [ ] 83. package.json scripts: start, dev, test, test:e2e, reset-demo.
-- [ ] 84. Add npm test script that runs node --test test/.
-- [ ] 85. test/e2e.test.mjs: full flow claim→push→gate→deploy→live (self-contained, temp data dir).
-- [ ] 86. test/git-server.test.mjs: auth 401, clone, push, bad token.
-- [ ] 87. TEACHER_PIN: generate random PIN on first run and print once (env override respected).
-- [ ] 88. Add .env.example with PORT, TEACHER_PIN, LLM_* vars.
+- [x] 79. README.md: what it is, quickstart, architecture diagram, roles, links to docs.
+- [x] 80. docs/QUICKSTART.md: teacher 5-minute setup + student 60-second start.
+- [x] 81. docs/API.md: every endpoint with auth + sample curl.
+- [x] 82. docs/SECURITY.md: tokens, PIN, LAN exposure, what is NOT protected.
+- [x] 83. package.json scripts: start, dev, test, test:e2e, reset-demo.
+- [x] 84. Add npm test script that runs node --test test/.
+- [x] 85. test/e2e.test.mjs: full flow claim→push→gate→deploy→live (self-contained, temp data dir).
+- [x] 86. test/git-server.test.mjs: auth 401, clone, push, bad token.
+- [x] 87. TEACHER_PIN: generate random PIN on first run and print once (env override respected).
+- [x] 88. Add .env.example with PORT, TEACHER_PIN, LLM_* vars.
 
 ## P — Performance (second loop) (89-100)
 
@@ -120,5 +120,5 @@ Generated after the first verified end-to-end run (claim → implement → submi
 - [ ] 96. Queue: parallelize syntax check per file (Promise.all).
 - [ ] 97. Sandbox: reuse worktree dirs, git gc periodically on class.git.
 - [ ] 98. Deploy: keep only last 10 live dirs, prune older asynchronously.
-- [ ] 99. Activity list capped 300 (done) — cap tasks.history per task to 50.
-- [ ] 100. Startup: lazy-load agents modules; measure & log boot times per init step.
+- [x] 99. Activity list capped 300 (done) — cap tasks.history per task to 50.
+- [x] 100. Startup: lazy-load agents modules; measure & log boot times per init step.
