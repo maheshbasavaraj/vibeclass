@@ -122,3 +122,51 @@ Generated after the first verified end-to-end run (claim → implement → submi
 - [x] 98. Deploy: keep only last 10 live dirs, prune older asynchronously.
 - [x] 99. Activity list capped 300 (done) — cap tasks.history per task to 50.
 - [x] 100. Startup: lazy-load agents modules; measure & log boot times per init step.
+
+## Wave 2 — Web dashboard (101-108)
+
+- [x] 101. Deploy History panel fed by `GET /api/live/history` (commit, relative time, task title, LIVE tag) with a teacher-only "↩ Roll back" per older entry (`POST /api/teacher/rollback`).
+- [x] 102. Header "Roll back last deploy" is history-aware — target comes from the real deploy history, not only merged-task derivation.
+- [x] 103. Rejected task cards show the failure inline: reason, `attempt · sha · age`, per-check name + ms + detail text, blocker issues with file, reviewer summary.
+- [x] 104. "📋 Copy feedback" button on my rejected task copies a paste-ready brief (task, branch, attempt/sha, reason, pass/FAIL checks, issues, fix command).
+- [x] 105. Sprint countdown warnings: toast at ≤60s and toast + emoji burst at ≤30s, re-armed on resume/extend/new sprint.
+- [x] 106. Keyboard shortcuts (`?`, `m`, `t`, `j`, `l`, `r`, `Esc`) plus a "⌨" help modal; inert while typing or when a dialog is open.
+- [x] 107. Personal merge celebration: when my task flips to merged while watching, tailored toast with points + confetti/merge blip (once per task).
+- [x] 108. Wave-2 CSS uses theme tokens only, is reduced-motion safe, and stays overflow-free at 1100px and 1440px.
+
+## Wave 2 — Server core & gamification (109-117)
+
+- [x] 109. Per-student achievement badges (`first_merge`, `hat_trick`, `centurion`, `speed_demon`, `clean_gate`, `bounce_back`, `streak`, `helper_squad`) evaluated in `mutate()`, stored on the student, activity-logged and toasted.
+- [x] 110. Snapshot additions are additive only: `students[].badges/badgeCount`, `leaderboard[].badges/badgeCount`, `badgeCatalog`, `kudos` (secrets still stripped).
+- [x] 111. `GET /api/me` returns earned badges, the catalog and `badgeProgress` (nearest unearned badges with current/target).
+- [x] 112. `GET /api/students/:id` profile: rank, badges + progress, merged tasks (sha, attempt, claim→merge ms), active task, kudos (404 unknown, 405 wrong method).
+- [x] 113. `GET /api/teacher/queue`: pending/running gate jobs with position, sha, branch, task, student, waitMs plus in-flight submitted/gating tasks.
+- [x] 114. `POST /api/teacher/students/:id/kudos`: shout-out with optional bonus points clamped 0–50 → `state.kudos`, activity, toast.
+- [x] 115. Sprint review recap carries a podium (top 3), merge timings/attempts, a heuristic kudos fallback and awards a once-per-sprint `sprint_mvp` badge.
+- [x] 116. State load, snapshot, `makeTask` and `addActivity` clamp/validate every field (points, strings, enums, unknown owners released to backlog, shapes).
+- [x] 117. `resetSession()` clears badges and kudos, and the WS state signature includes `kudos` so kudos-only changes broadcast.
+
+## Wave 2 — Gate / git / deploy (118-123)
+
+- [x] 118. Shared child-process registry (`server/gate/proc-registry.js`) — timeouts and server exit kill the whole process tree instead of leaking git/node children.
+- [x] 119. Absolute gate deadline (`VC_GATE_DEADLINE_MS`, default 150s) clamping every step timeout and rejecting overruns with a one-line reason.
+- [x] 120. Retry unexpected gate-job errors with exponential backoff (300/600/1200ms, max 3) and reject the submission after the last attempt instead of leaving it stuck in `gating`.
+- [x] 121. Post-switch live HTTP verification: fetch `/live/index.html`, `/live/manifest.js` and a versioned feature asset through the server and byte-compare; restore pointer/history and delete the dir on mismatch.
+- [x] 122. Gate diff processing capped by keeping the head: `git diff` killed at 40k chars, at most 20k chars returned with a truncation marker.
+- [x] 123. Every gate rejection reason is a single clean line naming the failing check, and submissions record `failedCheck` + total `gateMs` alongside per-step `checks[].ms`.
+
+## Wave 2 — Student CLI, template, tests, docs (124-136)
+
+- [x] 124. `vibe.mjs tasks [--all] [--json]` board view (phase, id, title, points, difficulty, branch, `yours`).
+- [x] 125. `vibe.mjs history [--limit N] [--json]` latest gate result per task (attempt, sha, verdict, reason, failed checks, hints, checks) + active-task timeline.
+- [x] 126. Rejected `vibe.mjs status` prints a "What to do next" block mapping each failed check to a fix hint with the exact local command; `--json` carries `failedChecks` + `hints`.
+- [x] 127. `vibe.mjs submit --json` emits one machine-readable object (scope/build/tests, commit/push, hints); CLI errors are `{ ok:false, error, hint }` with exit 1.
+- [x] 128. `vibe.mjs help <command>` renders a page per command (usage, options, JSON shape, exit codes); unknown command lists valid names and exits 1.
+- [x] 129. `vibe.mjs release [--task <id>] --json` returns `{ ok, taskId, status:'backlog', released, base }`.
+- [x] 130. Generated `TASK.md` includes a `## Never edit` protected list, allowed-file globs as backticked entries, trimmed acceptance checklist and scope-rule paragraph.
+- [x] 131. 16 new edge-case unit tests (parseRemoteUrl colons/percent-encoding/https, globMatch `**`/`?`/metacharacters, scopeViolations, payload shapes, hint mapping, help coverage).
+- [x] 132. `formatAgo` no longer renders "ago" for `null` / `''` timestamps.
+- [x] 133. End-to-end teacher review flow test (`test/review.test.mjs`): merge → end sprint → freeze grace → health audit → review recap + MVP badge → phase `between` → sprint 2.
+- [x] 134. Docs↔CLI drift guard (`test/docs.test.mjs`) fails if QUICKSTART stops documenting any command/flags or rejection hints.
+- [x] 135. `docs/QUICKSTART.md` updated for the new commands/flags (`tasks`, `history`, `help <cmd>`, `--json`, `--dry-run`, rejection hints, troubleshooting rows).
+- [x] 136. Test helper hardening: `Connection: close` removes the keep-alive ECONNRESET flake; spawned servers are unref'd + killed by an exit hook so `node --test test/` exits cleanly (~96s, 9/9).

@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 // VibeClass student CLI — Node built-ins only. Zero dependencies.
 //   node vibe.mjs start --task <id>       claim a task + create its branch + write TASK.md
+//   node vibe.mjs tasks [--all] [--json]  list the task board (backlog + your task)
 //   node vibe.mjs submit [-m "msg"]       scope-check + build + test, commit, push your task branch to the gate
 //   node vibe.mjs submit --dry-run        run the local checks only (no commit, no push)
 //   node vibe.mjs submit --force          skip the local checks and push anyway
-//   node vibe.mjs status [--json]         show your task status, verdict, checks
+//   node vibe.mjs submit [--json]         machine-readable local-check / push result
+//   node vibe.mjs status [--json]         show your task status, verdict, failed checks + how to fix them
+//   node vibe.mjs history [--json]        your recent gate results + the active task timeline
 //   node vibe.mjs whoami [--json]         show your student id, points and active task
 //   node vibe.mjs release [--task <id>]   give your claimed task back to the backlog
 //   node vibe.mjs brief                   print TASK.md
-//   node vibe.mjs help                    show help
+//   node vibe.mjs help [command]          show help (or help for one command)
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
@@ -33,11 +36,46 @@ const c = {
   cyan: (s) => paint('36', s),
 };
 const log = (...a) => console.log(...a);
+
+/** A user-facing failure with an optional hint. Thrown so `--json` commands can report it as JSON. */
+export class CliError extends Error {
+  constructor(message, hint = null) {
+    super(message);
+    this.name = 'CliError';
+    this.hint = hint || null;
+    this.cli = true;
+  }
+}
+
 const die = (msg, hint) => {
-  console.error(c.red(`✖ ${msg}`));
-  if (hint) console.error(c.dim(`  ${hint}`));
-  process.exit(1);
+  throw new CliError(msg, hint);
 };
+
+/** Print a caught error the way the CLI always has (✖ + dim hint). */
+function reportError(err) {
+  if (err && err.cli) {
+    console.error(c.red(`✖ ${err.message}`));
+    if (err.hint) console.error(c.dim(`  ${err.hint}`));
+    return;
+  }
+  console.error(c.red(`✖ ${err?.stack ?? String(err)}`));
+}
+
+/**
+ * Run a command; when `--json` was requested report a CliError as a JSON object on stdout
+ * (so agents can parse failures too) and exit 1.
+ */
+async function withJsonErrors(asJson, fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    if (asJson && err && err.cli) {
+      log(JSON.stringify({ ok: false, error: err.message, hint: err.hint ?? null }, null, 2));
+      process.exit(1);
+    }
+    throw err;
+  }
+}
 
 // ── git helpers ──────────────────────────────────────────────────────────────
 function git(args, { allowFail = false, inherit = false } = {}) {
@@ -60,15 +98,31 @@ function git(args, { allowFail = false, inherit = false } = {}) {
   }
 }
 
-/** Run a local node script (build / tests) with inherited stdio. Never throws. */
-function runNode(args, { timeoutMs = 180000 } = {}) {
+/**
+ * Run a local node script (build / tests). Inherits stdio by default; with `capture: true`
+ * it collects stdout+stderr instead (used by `submit --json`). Never throws.
+ */
+function runNode(args, { timeoutMs = 180000, capture = false } = {}) {
   try {
-    execFileSync(process.execPath, args, { cwd: ROOT, stdio: 'inherit', timeout: timeoutMs });
-    return { ok: true, code: 0 };
+    const out = execFileSync(process.execPath, args, {
+      cwd: ROOT,
+      stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+      timeout: timeoutMs,
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    return { ok: true, code: 0, timeout: false, output: capture ? String(out ?? '') : '' };
   } catch (err) {
     const code = typeof err?.status === 'number' ? err.status : 1;
-    return { ok: false, code, timeout: err?.code === 'ETIMEDOUT' };
+    const output = capture ? `${err?.stdout ?? ''}${err?.stderr ?? ''}` : '';
+    return { ok: false, code, timeout: err?.code === 'ETIMEDOUT', output };
   }
+}
+
+/** Last `n` characters of a possibly huge command output (for JSON payloads). */
+function tail(text, n = 2000) {
+  const s = String(text ?? '');
+  return s.length > n ? s.slice(-n) : s;
 }
 
 /**
@@ -173,6 +227,17 @@ export function isForbiddenPath(filePath) {
   return FORBIDDEN_PATHS.some((re) => re.test(f));
 }
 
+/** Human-readable protected paths for TASK.md (each must match FORBIDDEN_PATHS — tested). */
+export const PROTECTED_DISPLAY = [
+  'AGENTS.md',
+  'vibe.mjs',
+  'scripts/*',
+  'package.json',
+  'package-lock.json',
+  'index.html',
+  'src/main.js',
+];
+
 /**
  * Compare changed files against a task's allowedFiles globs.
  * Returns [] when everything is in scope, else [{ file, reason }].
@@ -192,6 +257,68 @@ export function scopeViolations(changedFiles, allowedFiles = []) {
     }
   }
   return violations;
+}
+
+// ── failure hints (turning a rejected gate result into a next step) ───────────
+const CHECK_HINTS = {
+  scope:
+    'Only files matching your task allowedFiles may change. Revert the rest (`git checkout -- <file>` for tracked files, delete new ones), then run `node vibe.mjs submit --dry-run`. `node vibe.mjs tasks --json` shows the globs.',
+  syntax:
+    'A changed JS file does not parse. Run `node --check <file>` on the files named in the detail above and fix the syntax error.',
+  build:
+    'Run `node scripts/build.mjs` locally — it names the feature file and the missing/invalid export (every feature needs `id`, `title`, `mount`).',
+  tests:
+    'Run `node --test test/` locally (from the repo root) and fix the failing test before pushing again.',
+  merge:
+    'main moved while gating: run `git fetch origin && git rebase origin/main`, resolve conflicts, then `node vibe.mjs submit` again.',
+  'ai-review':
+    'Read the review issues above and address or simplify the flagged code, then run `node vibe.mjs submit` again.',
+  deploy:
+    'The merged build failed to deploy — push again; if it keeps failing, show the teacher the output of `node vibe.mjs status`.',
+  gate: 'The gate was interrupted (server restart or timeout) — push again with `node vibe.mjs submit`.',
+  push: 'Check your connection and that the branch is yours. Plain HTTP rejects pushes to main — push your task-<id>-<slug> branch with `node vibe.mjs submit`.',
+};
+const FROZEN_HINT =
+  'The sprint is not running (lobby/freeze/review/between). Watch the phase with `node vibe.mjs status`, wait for the next sprint, then `node vibe.mjs submit` again.';
+const DEFAULT_HINT = 'Fix the problem above, then run `node vibe.mjs submit --dry-run` to re-check and `node vibe.mjs submit` to push again.';
+
+/** Actionable next step for one failed gate check name. Pure. */
+export function hintForCheck(name, detail = '') {
+  const key = String(name || '').toLowerCase();
+  if (CHECK_HINTS[key]) return CHECK_HINTS[key];
+  if (/frozen|not running|sprint is/i.test(String(detail || ''))) return FROZEN_HINT;
+  return DEFAULT_HINT;
+}
+
+/**
+ * Hints for a rejected submission ({ verdict, checks, reason }). Empty unless rejected.
+ * Returns [{ check, hint }] — one per failed check, or one general hint when no check ran.
+ */
+export function failureHints(submission) {
+  if (!submission || submission.verdict !== 'rejected') return [];
+  const checks = Array.isArray(submission.checks) ? submission.checks : [];
+  const failed = checks.filter((chk) => chk && chk.ok === false);
+  if (failed.length) {
+    return failed.map((chk) => ({ check: String(chk.name ?? 'gate'), hint: hintForCheck(chk.name, chk.detail) }));
+  }
+  const reason = String(submission.reason || '');
+  if (/frozen|not running|sprint is/i.test(reason)) return [{ check: 'sprint', hint: FROZEN_HINT }];
+  return [{ check: 'gate', hint: CHECK_HINTS.gate }];
+}
+
+/** Human "how long ago" for a timestamp. Pure (pass `now` for deterministic tests). */
+export function formatAgo(ts, now = Date.now()) {
+  const t = ts == null || ts === '' ? NaN : Number(ts);
+  const n = now == null || now === '' ? NaN : Number(now);
+  if (!Number.isFinite(t) || !Number.isFinite(n)) return '';
+  const sec = Math.max(0, Math.round((n - t) / 1000));
+  if (sec < 5) return 'just now';
+  if (sec < 60) return `${sec}s ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h ago`;
+  return `${Math.floor(hr / 24)}d ago`;
 }
 
 // ── HTTP helpers ─────────────────────────────────────────────────────────────
@@ -240,37 +367,55 @@ function writeState(patch) {
 }
 
 // ── TASK.md ──────────────────────────────────────────────────────────────────
-export function renderTaskMd(task) {
+export function renderTaskMd(task = {}) {
   const lines = [];
-  lines.push(`# Task #${task.id} — ${task.title}`);
+  lines.push(`# Task #${task.id ?? '?'} — ${task.title ?? '(untitled)'}`);
   lines.push('');
-  if (task.points != null || task.difficulty) {
-    lines.push(`> ${task.points ?? '?'} pts · difficulty: ${task.difficulty ?? '?'} · branch: \`${task.branch}\``);
+  const meta = [];
+  if (task.points != null) meta.push(`${task.points} pts`);
+  if (task.difficulty) meta.push(`difficulty: ${task.difficulty}`);
+  if (task.branch) meta.push(`branch: \`${task.branch}\``);
+  if (meta.length) {
+    lines.push(`> ${meta.join(' · ')}`);
     lines.push('');
   }
   lines.push('## What to build');
   lines.push('');
   lines.push(task.description || '(no description)');
   lines.push('');
-  if (Array.isArray(task.acceptance) && task.acceptance.length) {
+  const acceptance = Array.isArray(task.acceptance) ? task.acceptance.map((a) => String(a).trim()).filter(Boolean) : [];
+  if (acceptance.length) {
     lines.push('## Acceptance criteria');
     lines.push('');
-    for (const a of task.acceptance) lines.push(`- [ ] ${a}`);
+    lines.push('The gate reviewer checks these — make sure your tests cover each one:');
+    lines.push('');
+    for (const a of acceptance) lines.push(`- [ ] ${a}`);
     lines.push('');
   }
   lines.push('## Allowed files (edit ONLY these)');
   lines.push('');
-  const allowed = Array.isArray(task.allowedFiles) ? task.allowedFiles : [];
+  lines.push('Every changed file must match one of these globs, or the gate rejects the push (scope check):');
+  lines.push('');
+  const allowed = Array.isArray(task.allowedFiles) ? task.allowedFiles.map(String).filter(Boolean) : [];
   if (allowed.length) for (const f of allowed) lines.push(`- \`${f}\``);
   else lines.push('- (none listed — ask the teacher)');
+  lines.push('');
+  lines.push('## Never edit (protected — rejected even if a glob matches)');
+  lines.push('');
+  for (const f of PROTECTED_DISPLAY) lines.push(`- \`${f}\``);
+  lines.push('');
+  lines.push('Never commit `TASK.md`, `.vibe/` or `dist/` either — they are generated/gitignored.');
   lines.push('');
   lines.push('## Workflow');
   lines.push('');
   lines.push('1. Read `AGENTS.md` and the sample features in `src/features/`.');
   lines.push('2. Implement the feature + its tests inside the allowed files.');
   lines.push('3. Run `node scripts/build.mjs` and `node --test test/` until both pass.');
-  lines.push('4. Run `node vibe.mjs submit -m "feat: ..."` to push branch `' + task.branch + '` to the gate (add `--dry-run` to check locally first).');
-  lines.push('5. Watch with `node vibe.mjs status`. If rejected, fix and submit again.');
+  lines.push('4. Run `node vibe.mjs submit --dry-run` to check locally, then `node vibe.mjs submit -m "feat: ..."` to push branch `' + (task.branch ?? 'task-<id>-<slug>') + '` to the gate.');
+  lines.push('5. Watch with `node vibe.mjs status` — on rejection it names the failed check and how to fix it.');
+  lines.push('6. Review your gate results with `node vibe.mjs history`.');
+  lines.push('');
+  lines.push('The gate runs: scope → syntax → build → tests → AI review → merge → deploy.');
   lines.push('');
   return lines.join('\n');
 }
@@ -399,86 +544,142 @@ async function cmdStart(args) {
 }
 
 async function cmdSubmit(args) {
+  const json = args.includes('--json');
   const dryRun = args.includes('--dry-run');
   const force = args.includes('--force');
   const mi = args.indexOf('-m');
   const mIdx = mi >= 0 ? mi : args.indexOf('--message');
-  const message = mIdx >= 0 && args[mIdx + 1] ? args[mIdx + 1] : null;
+  let message = mIdx >= 0 && args[mIdx + 1] ? args[mIdx + 1] : null;
+  if (message && message.startsWith('--')) message = null;
+  const say = (...a) => {
+    if (!json) log(...a);
+  };
+  const sayErr = (...a) => {
+    if (!json) console.error(...a);
+  };
+
+  /** Machine-readable result (`submit --json`); also built in human mode (unused there). */
+  const result = {
+    ok: false,
+    command: 'submit',
+    dryRun,
+    force,
+    branch: null,
+    taskId: null,
+    scope: null,
+    build: null,
+    tests: null,
+    committed: null,
+    pushed: null,
+    error: null,
+    hints: [],
+  };
+  const finish = (code) => {
+    if (json) log(JSON.stringify(result, null, 2));
+    process.exit(code);
+  };
 
   const branch = git(['rev-parse', '--abbrev-ref', 'HEAD'], { allowFail: true }) || '';
   if (!/^task-\d+-/.test(branch)) {
     die(`current branch "${branch || '?'}" is not a task branch`, 'Run `node vibe.mjs start --task <id>` first (branches look like task-<id>-<slug>).');
   }
   const taskId = taskIdFromBranch(branch) ?? readState().taskId;
+  result.branch = branch;
+  result.taskId = taskId ?? null;
   const rem = remote();
 
-  log(c.bold(`Local checks for ${branch}`) + c.dim(dryRun ? '  (dry run — nothing will be committed or pushed)' : ''));
+  say(c.bold(`Local checks for ${branch}`) + c.dim(dryRun ? '  (dry run — nothing will be committed or pushed)' : ''));
 
   // 1. Scope pre-check: every changed file must match task.allowedFiles.
   let scopeOk = true;
   const changed = changedFiles();
   if (force) {
-    log(c.yellow('ℹ --force: skipping scope check'));
+    say(c.yellow('ℹ --force: skipping scope check'));
+    result.scope = { ok: true, skipped: true, changed: changed.length, allowed: null, violations: [] };
   } else if (changed.length === 0) {
-    log(c.yellow('ℹ scope: no changed files vs origin/main yet.'));
+    say(c.yellow('ℹ scope: no changed files vs origin/main yet.'));
+    result.scope = { ok: true, skipped: true, changed: 0, allowed: null, violations: [], note: 'no changed files vs origin/main yet' };
   } else {
     const scope = await lookupAllowedFiles(rem, taskId);
     if (scope.allowedFiles) {
       const violations = scopeViolations(changed, scope.allowedFiles);
+      result.scope = {
+        ok: violations.length === 0,
+        skipped: false,
+        changed: changed.length,
+        allowed: scope.allowedFiles,
+        violations,
+      };
       if (violations.length) {
         scopeOk = false;
-        console.error(c.red('✖ scope check failed — these changed files are outside task allowedFiles:'));
-        for (const v of violations) console.error(`  - ${c.magenta(v.file)} ${c.dim(`(${v.reason})`)}`);
-        console.error(c.dim(`  allowed: ${scope.allowedFiles.join(', ') || '(none listed)'}`));
+        sayErr(c.red('✖ scope check failed — these changed files are outside task allowedFiles:'));
+        for (const v of violations) sayErr(`  - ${c.magenta(v.file)} ${c.dim(`(${v.reason})`)}`);
+        sayErr(c.dim(`  allowed: ${scope.allowedFiles.join(', ') || '(none listed)'}`));
+        sayErr(c.dim(`  hint: ${hintForCheck('scope')}`));
       } else {
-        log(c.green(`✔ scope: ${changed.length} changed file(s) match task #${taskId} allowedFiles`));
+        say(c.green(`✔ scope: ${changed.length} changed file(s) match task #${taskId} allowedFiles`));
       }
     } else {
-      log(c.yellow(`ℹ scope check skipped: ${scope.error}`));
+      say(c.yellow(`ℹ scope check skipped: ${scope.error}`));
+      result.scope = { ok: true, skipped: true, changed: changed.length, allowed: null, violations: [], note: scope.error };
     }
   }
 
   // 2. Build + tests (abort clearly on failure unless --force).
   let checksOk = true;
   if (force) {
-    log(c.yellow('ℹ --force: skipping build + tests'));
+    say(c.yellow('ℹ --force: skipping build + tests'));
   } else {
-    if (!existsSync(DIST_INDEX)) log(c.yellow('ℹ dist/ is missing or stale — the build will regenerate it.'));
-    log(c.dim('→ node scripts/build.mjs'));
-    const b = runNode(['scripts/build.mjs']);
+    if (!existsSync(DIST_INDEX)) say(c.yellow('ℹ dist/ is missing or stale — the build will regenerate it.'));
+    say(c.dim('→ node scripts/build.mjs'));
+    const b = runNode(['scripts/build.mjs'], { capture: json });
+    result.build = { ok: b.ok, code: b.code, timeout: !!b.timeout, ...(json ? { output: tail(b.output, 2000) } : {}) };
     if (b.ok) {
-      log(c.green('✔ build passed'));
+      say(c.green('✔ build passed'));
     } else {
       checksOk = false;
-      console.error(c.red(`✖ build failed${b.timeout ? ' (timed out)' : ` (exit ${b.code})`} — fix it before submitting.`));
+      sayErr(c.red(`✖ build failed${b.timeout ? ' (timed out)' : ` (exit ${b.code})`} — fix it before submitting.`));
+      sayErr(c.dim(`  hint: ${hintForCheck('build')}`));
     }
     if (checksOk) {
-      log(c.dim('→ node --test test/'));
-      const t = runNode(['--test', 'test/']);
+      say(c.dim('→ node --test test/'));
+      const t = runNode(['--test', 'test/'], { capture: json });
+      result.tests = { ok: t.ok, code: t.code, timeout: !!t.timeout, ...(json ? { output: tail(t.output, 4000) } : {}) };
       if (t.ok) {
-        log(c.green('✔ tests passed'));
+        say(c.green('✔ tests passed'));
       } else {
         checksOk = false;
-        console.error(c.red(`✖ tests failed${t.timeout ? ' (timed out)' : ` (exit ${t.code})`} — fix them before submitting.`));
+        sayErr(c.red(`✖ tests failed${t.timeout ? ' (timed out)' : ` (exit ${t.code})`} — fix them before submitting.`));
+        sayErr(c.dim(`  hint: ${hintForCheck('tests')}`));
       }
     } else {
-      log(c.yellow('ℹ tests skipped because the build failed.'));
+      say(c.yellow('ℹ tests skipped because the build failed.'));
     }
   }
 
   const ok = scopeOk && checksOk;
-  if (dryRun) {
-    log('');
-    if (ok) {
-      log(c.green('✔ dry run passed — nothing was committed or pushed.'));
-      log(c.dim('  Run `node vibe.mjs submit -m "feat: …"` to send it to the gate.'));
-    } else {
-      console.error(c.red('✖ dry run failed — nothing was committed or pushed.'));
-      console.error(c.dim('  Fix the problems above and run `node vibe.mjs submit --dry-run` again.'));
+  result.ok = ok;
+  if (!ok) {
+    result.error = 'local checks failed — nothing was committed or pushed';
+    if (!scopeOk) result.hints.push({ check: 'scope', hint: hintForCheck('scope') });
+    if (!checksOk) {
+      const failedName = result.build && !result.build.ok ? 'build' : 'tests';
+      result.hints.push({ check: failedName, hint: hintForCheck(failedName) });
     }
-    process.exit(ok ? 0 : 1);
+  }
+  if (dryRun) {
+    say('');
+    if (ok) {
+      say(c.green('✔ dry run passed — nothing was committed or pushed.'));
+      say(c.dim('  Run `node vibe.mjs submit -m "feat: …"` to send it to the gate.'));
+    } else {
+      sayErr(c.red('✖ dry run failed — nothing was committed or pushed.'));
+      sayErr(c.dim('  Fix the problems above and run `node vibe.mjs submit --dry-run` again.'));
+    }
+    finish(ok ? 0 : 1);
   }
   if (!ok) {
+    if (json) finish(1);
     die(
       'local checks failed — nothing was committed or pushed',
       'Fix the problems above, then run `node vibe.mjs submit --dry-run` to re-check. `--force` skips the checks (not recommended).',
@@ -491,23 +692,33 @@ async function cmdSubmit(args) {
   if (hasStaged) {
     const msg = message ? `${message} [task-${taskId}]` : `task ${taskId}: update`;
     git(['commit', '-m', msg]);
-    log(c.green(`✔ committed: ${msg}`));
+    result.committed = msg;
+    say(c.green(`✔ committed: ${msg}`));
   } else {
-    log(c.yellow('ℹ nothing new to commit — pushing existing commits.'));
+    say(c.yellow('ℹ nothing new to commit — pushing existing commits.'));
   }
 
   const headSha = git(['rev-parse', '--short', 'HEAD'], { allowFail: true }) || '?';
-  log(c.dim(`→ pushing ${branch} (${headSha}) to the gate …`));
+  say(c.dim(`→ pushing ${branch} (${headSha}) to the gate …`));
   const push = git(['push', '--force-with-lease', 'origin', `HEAD:${branch}`], { allowFail: true });
-  if (push === null) die('push failed', 'Check your connection, or that the branch is yours. Plain HTTP rejects pushes to main — only your task-<id>-<slug> branch.');
+  if (push === null) {
+    result.ok = false;
+    result.error = 'push failed';
+    result.hints.push({ check: 'push', hint: hintForCheck('push') });
+    if (json) finish(1);
+    die('push failed', 'Check your connection, or that the branch is yours. Plain HTTP rejects pushes to main — only your task-<id>-<slug> branch.');
+  }
 
+  result.pushed = { branch, sha: headSha };
   writeState({ taskId, branch });
-  log(c.green(`✔ pushed ${branch} (${headSha})`));
-  log('');
-  log(c.bold('Gate is running:') + ' scope → syntax → build → tests → AI review → merge → deploy');
-  log(`  Dashboard: ${c.cyan(rem.base + '/')}`);
-  log(`  Console:   ${c.cyan('node vibe.mjs status')}`);
-  log('');
+  say(c.green(`✔ pushed ${branch} (${headSha})`));
+  say('');
+  say(c.bold('Gate is running:') + ' scope → syntax → build → tests → AI review → merge → deploy');
+  say(`  Dashboard: ${c.cyan(rem.base + '/')}`);
+  say(`  Console:   ${c.cyan('node vibe.mjs status')}`);
+  say(`  History:   ${c.cyan('node vibe.mjs history')}`);
+  say('');
+  if (json) log(JSON.stringify(result, null, 2));
 }
 
 function statusIcon(ok) {
@@ -517,6 +728,8 @@ function statusIcon(ok) {
 /** Machine-readable status payload for `status --json` (pure, exported for tests). */
 export function buildStatusPayload({ student, task, phase = null, serverNow = null } = {}) {
   const s = student || {};
+  const sub = task?.submission ?? null;
+  const checks = Array.isArray(sub?.checks) ? sub.checks : [];
   return {
     student: {
       id: s.id ?? null,
@@ -534,8 +747,10 @@ export function buildStatusPayload({ student, task, phase = null, serverNow = nu
           points: task.points ?? null,
         }
       : null,
-    submission: task?.submission ?? null,
-    verdict: task?.submission?.verdict ?? null,
+    submission: sub,
+    verdict: sub?.verdict ?? null,
+    failedChecks: checks.filter((chk) => chk && chk.ok === false).map((chk) => String(chk.name ?? 'gate')),
+    hints: failureHints(sub),
     phase: phase ?? null,
     serverNow: serverNow ?? null,
   };
@@ -614,8 +829,197 @@ async function cmdStatus(args = []) {
     }
   }
   log('');
-  if (s.verdict === 'rejected') log(c.yellow('Fix the failed checks, run build + tests, then `node vibe.mjs submit` again.'));
+  if (s.verdict === 'rejected') {
+    const hints = failureHints(s);
+    if (hints.length) {
+      log(c.yellow('What to do next'));
+      for (const h of hints) log(`  ${c.bold(String(h.check))} → ${h.hint}`);
+      log('');
+    }
+    log(c.yellow('Fix it, run `node scripts/build.mjs` + `node --test test/`, then `node vibe.mjs submit` again.'));
+    log(c.dim('  Full gate history: `node vibe.mjs history` · machine-readable: `node vibe.mjs status --json`'));
+  }
   if (s.verdict === 'approved') log(c.green('🎉 Merged and live! Claim another task with `node vibe.mjs start --task <id>`.'));
+  if (s.verdict == null) log(c.dim('Gate is still running — check again in a few seconds (`node vibe.mjs status`).'));
+}
+
+/** Machine-readable task board payload for `tasks --json` (pure, exported for tests). */
+export function buildTasksPayload({ tasks = [], studentId = null, phase = null, all = false, serverNow = null } = {}) {
+  const list = (Array.isArray(tasks) ? tasks : [])
+    .filter((t) => t && typeof t === 'object')
+    .map((t) => ({
+      id: t.id ?? null,
+      title: String(t.title ?? ''),
+      status: String(t.status ?? 'backlog'),
+      points: t.points ?? null,
+      difficulty: t.difficulty ?? null,
+      branch: t.branch ?? null,
+      claimedBy: t.claimedBy ?? null,
+      mine: Boolean(studentId) && t.claimedBy === studentId,
+      allowedFiles: Array.isArray(t.allowedFiles) ? t.allowedFiles.map(String) : [],
+      acceptance: Array.isArray(t.acceptance) ? t.acceptance.map(String) : [],
+    }));
+  // Default view: claimable backlog + whatever is yours. --all shows the whole board.
+  const shown = all ? list : list.filter((t) => t.status === 'backlog' || t.mine);
+  return {
+    phase: phase ?? null,
+    serverNow: serverNow ?? null,
+    total: list.length,
+    count: shown.length,
+    tasks: shown,
+  };
+}
+
+/**
+ * Pure payload for `history`: my latest gate result per task (sorted newest first) plus the
+ * active task's timeline events. Exported for tests.
+ */
+export function buildHistoryPayload({ student = null, tasks = [], timeline = [], limit = 10, now = null } = {}) {
+  const sid = student?.id ?? null;
+  const all = (Array.isArray(tasks) ? tasks : [])
+    .filter((t) => t && t.submission && (t.claimedBy === sid || t.submission.studentId === sid))
+    .map((t) => {
+      const s = t.submission;
+      const checks = Array.isArray(s.checks)
+        ? s.checks.map((chk) => ({
+            name: String(chk?.name ?? 'gate'),
+            ok: chk?.ok === true,
+            ms: chk?.ms ?? null,
+            detail: String(chk?.detail ?? ''),
+          }))
+        : [];
+      return {
+        taskId: t.id ?? null,
+        title: String(t.title ?? ''),
+        branch: t.branch ?? null,
+        attempt: s.attempt ?? 1,
+        sha: s.sha ?? null,
+        verdict: s.verdict ?? null,
+        reason: s.reason ?? null,
+        at: s.at ?? null,
+        failed: checks.filter((chk) => chk.ok === false).map((chk) => chk.name),
+        hints: failureHints(s),
+        checks,
+      };
+    })
+    .sort((a, b) => (Number(b.at) || 0) - (Number(a.at) || 0));
+  const n = Number(limit);
+  const shown = Number.isFinite(n) && n > 0 ? all.slice(0, Math.floor(n)) : all;
+  const events = (Array.isArray(timeline) ? timeline : [])
+    .filter((e) => e && e.ts != null)
+    .map((e) => ({ ts: Number(e.ts) || 0, event: String(e.event ?? 'event'), text: String(e.text ?? '') }))
+    .sort((a, b) => b.ts - a.ts);
+  return {
+    student: student ? { id: student.id ?? null, name: student.name ?? null, points: student.points ?? null, completed: student.completed ?? null } : null,
+    now: now ?? Date.now(),
+    total: all.length,
+    count: shown.length,
+    submissions: shown,
+    events,
+  };
+}
+
+async function cmdTasks(args = []) {
+  const asJson = args.includes('--json');
+  const all = args.includes('--all');
+  const rem = remote();
+  const st = await api(rem, 'GET', '/api/state', { token: rem.token });
+  if (!st.ok) die(st.data?.error || `could not load /api/state (HTTP ${st.status})`, 'Is the server running and are you on the class network?');
+  const snap = st.data || {};
+  const phase = snap.session?.sprint?.phase ?? null;
+  const sprint = snap.session?.sprint ?? {};
+  const payload = buildTasksPayload({
+    tasks: snap.tasks,
+    studentId: rem.user,
+    phase,
+    all,
+    serverNow: snap.serverNow ?? Date.now(),
+  });
+  if (asJson) {
+    log(JSON.stringify({ ...payload, sprint: { number: sprint.number ?? null, phase, remainingMs: sprint.remainingMs ?? null } }, null, 2));
+    return;
+  }
+  log(
+    c.bold(`Task board${sprint.number ? ` · sprint ${sprint.number}` : ''}`) +
+      c.dim(` · phase: ${phase ?? '?'} · showing ${payload.count} of ${payload.total}`),
+  );
+  if (payload.count === 0) {
+    log(c.dim(all ? 'No tasks yet — the teacher decomposes the goal into tasks.' : 'No backlog tasks right now. Try `node vibe.mjs tasks --all` or wait for the next sprint review.'));
+    return;
+  }
+  log('');
+  for (const t of payload.tasks) {
+    const pts = t.points != null ? c.dim(` · ${t.points} pts · ${t.difficulty ?? '?'}`) : '';
+    const tag = t.mine ? c.cyan(` ← yours (${t.status})`) : t.status === 'backlog' ? '' : c.dim(` (${t.status})`);
+    log(`  ${c.bold(`#${String(t.id ?? '?').padEnd(3)}`)} ${t.title}${pts}${tag}`);
+  }
+  log('');
+  if (phase && phase !== 'sprint') log(c.yellow(`ℹ phase is "${phase}" — tasks can only be claimed while a sprint is running.`));
+  log(c.dim('Claim one with `node vibe.mjs start --task <id>` (one active task at a time).'));
+}
+
+async function cmdHistory(args = []) {
+  const asJson = args.includes('--json');
+  const li = args.indexOf('--limit');
+  let limit = 10;
+  if (li >= 0) {
+    limit = Number(args[li + 1]);
+    if (!Number.isInteger(limit) || limit <= 0) die('usage: node vibe.mjs history [--limit <n>] [--json]');
+  }
+  const rem = remote();
+  const me = await api(rem, 'GET', '/api/me', { token: rem.token });
+  if (!me.ok) die(me.data?.error || `could not load /api/me (HTTP ${me.status})`, 'Is your token still valid? Re-join the class if needed.');
+  const st = await api(rem, 'GET', '/api/state', { token: rem.token });
+  if (!st.ok) die(st.data?.error || `could not load /api/state (HTTP ${st.status})`);
+  const student = me.data?.student || { id: rem.user, name: rem.user };
+  const snap = st.data || {};
+  const now = snap.serverNow ?? Date.now();
+  const activeTask = me.data?.task ?? null;
+  // `/api/state` strips per-task history, but `/api/me` returns the full active task (with events).
+  const timeline = Array.isArray(activeTask?.history) ? activeTask.history.slice(-Math.max(limit, 10)) : [];
+  const payload = buildHistoryPayload({ student, tasks: snap.tasks, timeline, limit, now });
+  if (asJson) {
+    log(
+      JSON.stringify(
+        {
+          ...payload,
+          timelineTask: activeTask
+            ? { id: activeTask.id ?? null, title: activeTask.title ?? null, status: activeTask.status ?? null, branch: activeTask.branch ?? null }
+            : null,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+  log(c.bold(`Gate history — ${student.name ?? rem.user}`) + c.dim(` · ${payload.total} submitted task${payload.total === 1 ? '' : 's'} · latest attempt per task`));
+  if (payload.count === 0) {
+    log(c.dim('No submissions yet. Push your task with `node vibe.mjs submit -m "feat: …"` then run `node vibe.mjs status`.'));
+    return;
+  }
+  for (const s of payload.submissions) {
+    const verdict =
+      s.verdict === 'approved'
+        ? c.green('✔ approved')
+        : s.verdict === 'rejected'
+          ? c.red('✖ rejected')
+          : c.yellow(`⏳ ${s.verdict ?? 'queued'} — gate running…`);
+    const when = s.at ? c.dim(` · ${formatAgo(s.at, now)}`) : '';
+    log('');
+    log(`${c.bold(`#${s.taskId} ${s.title}`)}  ${verdict}${c.dim(` · attempt ${s.attempt} · ${String(s.sha ?? '').slice(0, 7)}`)}${when}`);
+    if (s.reason) log(`  ${c.red('reason:')} ${s.reason}`);
+    if (s.failed.length) log(`  ${c.dim('failed:')} ${s.failed.join(', ')}`);
+    for (const h of s.hints) log(c.dim(`  → ${h.hint}`));
+  }
+  if (activeTask && payload.events.length) {
+    log('');
+    log(c.bold(`Task #${activeTask.id} timeline`));
+    for (const e of payload.events.slice(0, limit)) {
+      const hhmm = new Date(e.ts).toTimeString().slice(0, 5);
+      log(c.dim(`  ${hhmm}  ${e.event.padEnd(10)} ${e.text}`));
+    }
+  }
 }
 
 async function cmdWhoami(args = []) {
@@ -641,11 +1045,15 @@ async function cmdWhoami(args = []) {
 }
 
 async function cmdRelease(args = []) {
+  const asJson = args.includes('--json');
+  const say = (...a) => {
+    if (!asJson) log(...a);
+  };
   const ti = args.indexOf('--task');
   let taskId = null;
   if (ti >= 0) {
     taskId = Number(args[ti + 1]);
-    if (!Number.isInteger(taskId) || taskId <= 0) die('usage: node vibe.mjs release [--task <id>]');
+    if (!Number.isInteger(taskId) || taskId <= 0) die('usage: node vibe.mjs release [--task <id>] [--json]');
   }
 
   const rem = remote();
@@ -659,7 +1067,7 @@ async function cmdRelease(args = []) {
   }
   if (!taskId) die('no task to release', 'Pass one explicitly: node vibe.mjs release --task <id>');
 
-  log(c.dim(`→ releasing task #${taskId} as ${rem.user} …`));
+  say(c.dim(`→ releasing task #${taskId} as ${rem.user} …`));
   const res = await api(rem, 'POST', `/api/tasks/${taskId}/release`, { token: rem.token, body: { token: rem.token } });
   if (!res.ok) {
     const msg = res.data?.error || `release failed (HTTP ${res.status})`;
@@ -671,7 +1079,12 @@ async function cmdRelease(args = []) {
     die(msg, hint);
   }
 
-  if (Number(readState().taskId) === taskId) writeState({ taskId: null, branch: null });
+  const forgot = Number(readState().taskId) === taskId;
+  if (forgot) writeState({ taskId: null, branch: null });
+  if (asJson) {
+    log(JSON.stringify({ ok: true, taskId, released: true, status: 'backlog', base: rem.base }, null, 2));
+    return;
+  }
   log(c.green(`✔ task #${taskId} is back in the backlog.`));
   log(c.dim('  TASK.md is now stale — run `node vibe.mjs start --task <id>` to claim another task.'));
 }
@@ -681,23 +1094,148 @@ function cmdBrief() {
   log(readFileSync(TASK_FILE, 'utf8'));
 }
 
-function cmdHelp() {
-  log(`
+/** Every command the CLI accepts (in help order). Exported so tests/docs can check coverage. */
+export const COMMAND_NAMES = ['start', 'tasks', 'submit', 'status', 'history', 'whoami', 'release', 'brief', 'help'];
+
+const COMMAND_SUMMARY = {
+  start: 'Claim task <id>, write TASK.md, and check out branch task-<id>-<slug> from origin/main.',
+  tasks: 'List the task board: claimable backlog tasks plus your own task (--all for every task).',
+  submit: 'Run the local checks (scope → build → tests), commit your changes (if any), and push your task branch to the gate.',
+  status: 'Show your current task, gate verdict, reason, check results and what to do next.',
+  history: 'Show your recent gate results (latest attempt per task) and the active task timeline.',
+  whoami: 'Show your student id, name, points, merged count and active task.',
+  release: 'Give your claimed task back to the backlog (defaults to your current task).',
+  brief: 'Print TASK.md.',
+  help: 'Show this help, or `help <command>` for one command.',
+};
+
+/** Per-command help text, shown by `node vibe.mjs help <command>`. Exported for tests. */
+export const HELP_TOPICS = {
+  start: `node vibe.mjs start --task <id>
+
+Claims task <id> on the server, writes TASK.md, fetches origin/main and checks out the
+task branch (task-<id>-<slug>). If the task is already yours it continues on it.
+
+Options
+  --task <id>     the backlog task id (a bare number also works: start 3)
+
+Notes
+  - One active task per student: submit or \`release\` your current task first.
+  - Tasks can only be claimed while the sprint phase is "sprint".
+  - Run \`node vibe.mjs tasks\` to see claimable ids.`,
+  tasks: `node vibe.mjs tasks [--all] [--json]
+
+Lists the task board from /api/state: claimable backlog tasks plus any task you already
+hold, with id, title, points, difficulty and your ownership marker.
+
+Options
+  --all       show every task on the board (claimed, gating, merged, rejected too)
+  --json      machine-readable: { phase, sprint, total, count, tasks: [{ id, title, status,
+              points, difficulty, branch, claimedBy, mine, allowedFiles, acceptance }] }
+
+The sprint phase is printed first — claiming only works while it is "sprint".`,
+  submit: `node vibe.mjs submit [-m "msg"] [--dry-run] [--force] [--json]
+
+Runs the local checks, then commits everything and pushes your task branch to the gate.
+Local checks: scope (changed files vs task.allowedFiles) → build (scripts/build.mjs)
+→ tests (node --test test/).
+
+Options
+  -m, --message <msg>   commit message (task id is appended as "[task-<id>]")
+  --dry-run             run the checks, print the result, stop — no commit, no push
+  --force               skip scope + build + tests and push anyway (not recommended)
+  --json                print one JSON object on stdout instead of human logs:
+                        { ok, command, dryRun, force, branch, taskId,
+                          scope: { ok, skipped, changed, allowed, violations },
+                          build: { ok, code, timeout, output },
+                          tests: { ok, code, timeout, output },
+                          committed, pushed: { branch, sha }, error, hints: [{ check, hint }] }
+
+Exit codes
+  0  dry run passed, or the push reached the gate (the gate itself decides merge/reject)
+  1  local checks failed (nothing committed or pushed) or a precondition failed
+
+Check the result with \`node vibe.mjs status\` and \`node vibe.mjs history\`.`,
+  status: `node vibe.mjs status [--json]
+
+Shows your active (or most recent) task, its status, the gate verdict, the reason, every
+gate check and — when rejected — the failed check plus a hint on how to fix it.
+
+Options
+  --json   machine-readable: { student, task, submission, verdict, failedChecks, hints,
+           phase, serverNow }
+
+hints is [{ check, hint }] for a rejected submission and [] otherwise.`,
+  history: `node vibe.mjs history [--limit <n>] [--json]
+
+Shows your recent gate results: the latest submission of each task you claimed or
+submitted (newest first) with verdict, attempt, sha, reason, failed checks and hints.
+If you hold an active task, its event timeline (claimed / submitted / rejected / merged)
+is printed after the list (from /api/me, which keeps per-task history).
+
+Options
+  --limit <n>   how many submissions to show (default 10)
+  --json        machine-readable: { student, now, total, count,
+                submissions: [{ taskId, title, branch, attempt, sha, verdict, reason, at,
+                                failed, hints, checks }],
+                events: [{ ts, event, text }], timelineTask }
+
+Note: the server keeps only the latest submission per task in /api/state, so earlier
+attempts of the same task appear as timeline events, not as separate rows.`,
+  whoami: `node vibe.mjs whoami [--json]
+
+Shows your student id, name, points, merged count, helpers and active task.
+
+Options
+  --json   machine-readable: { student, task, base }`,
+  release: `node vibe.mjs release [--task <id>] [--json]
+
+Gives your claimed task back to the backlog. Defaults to the task of the current branch
+or the active task from /api/me.
+
+Options
+  --task <id>   release a specific task (must be claimed by you)
+  --json        machine-readable: { ok, taskId, released, status, base }
+
+Submissions that are gating or already merged cannot be released.`,
+  brief: `node vibe.mjs brief
+
+Prints TASK.md (written by \`node vibe.mjs start\`).`,
+  help: `node vibe.mjs help [command]
+
+Without arguments: the command list and a typical flow.
+With a command name: detailed usage for that command (e.g. \`node vibe.mjs help submit\`).`,
+};
+
+/** Render the general help or the help for one command. Pure (exported for tests). */
+export function renderHelp(topic = null) {
+  const key = topic ? String(topic).toLowerCase() : null;
+  if (key && Object.hasOwn(HELP_TOPICS, key)) {
+    return `\n${c.bold(`vibe.mjs ${key}`)}\n\n${HELP_TOPICS[key]}\n\n${c.dim('Run `node vibe.mjs help` for the command list.')}\n`;
+  }
+  const rows = COMMAND_NAMES.map((name) => {
+    const usage = {
+      start: 'start --task <id>',
+      tasks: 'tasks [--all] [--json]',
+      submit: 'submit [-m "msg"] [--dry-run|--force] [--json]',
+      status: 'status [--json]',
+      history: 'history [--limit <n>] [--json]',
+      whoami: 'whoami [--json]',
+      release: 'release [--task <id>] [--json]',
+      brief: 'brief',
+      help: 'help [command]',
+    }[name];
+    return `  ${c.cyan(usage.padEnd(52))} ${COMMAND_SUMMARY[name]}`;
+  });
+  return `
 ${c.bold('vibe.mjs')} — VibeClass student CLI (zero dependencies)
 
 ${c.bold('USAGE')}
   node vibe.mjs <command> [options]
+  node vibe.mjs help <command>          detailed options, output and exit codes
 
 ${c.bold('COMMANDS')}
-  ${c.cyan('start --task <id>')}        Claim task <id>, write TASK.md, and check out branch task-<id>-<slug> from origin/main.
-  ${c.cyan('submit [-m "msg"]')}        Run the local checks (scope → build → tests), commit your changes (if any), and push your task branch to the gate.
-                          --dry-run  Run the same local checks, print the result, and stop — no commit, no push.
-                          --force    Skip the local scope/build/test checks and push anyway.
-  ${c.cyan('status [--json]')}         Show your current task, gate verdict, reason, and check results (--json for agents).
-  ${c.cyan('whoami [--json]')}         Show your student id, name, points, merged count and active task.
-  ${c.cyan('release [--task <id>]')}   Give your claimed task back to the backlog (defaults to your current task).
-  ${c.cyan('brief')}                    Print TASK.md.
-  ${c.cyan('help')}                     Show this help.
+${rows.join('\n')}
 
 ${c.bold('API')} is derived from ${c.dim('git remote get-url origin')}
   http://<studentId>:<token>@<host>:<port>/git/class.git  →  http://<host>:<port>
@@ -709,8 +1247,25 @@ ${c.bold('TYPICAL FLOW')}
   node vibe.mjs submit --dry-run
   node vibe.mjs submit -m "feat: add my widget"
   node vibe.mjs status
+  node vibe.mjs history
   node vibe.mjs whoami
-`);
+`;
+}
+
+function cmdHelp(args = []) {
+  const topic = args.find((a) => !String(a).startsWith('-'));
+  if (!topic) {
+    log(renderHelp());
+    return;
+  }
+  const key = String(topic).toLowerCase();
+  if (!Object.hasOwn(HELP_TOPICS, key)) {
+    console.error(c.red(`✖ unknown command "${topic}"`));
+    console.error(c.dim(`  Known commands: ${COMMAND_NAMES.join(', ')}`));
+    log(renderHelp());
+    process.exit(1);
+  }
+  log(renderHelp(key));
 }
 
 // ── entry ────────────────────────────────────────────────────────────────────
@@ -718,20 +1273,26 @@ async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
   switch (cmd) {
     case 'start': return cmdStart(rest);
-    case 'submit': return cmdSubmit(rest);
+    case 'tasks': return withJsonErrors(rest.includes('--json'), () => cmdTasks(rest));
+    case 'submit': return withJsonErrors(rest.includes('--json'), () => cmdSubmit(rest));
     case 'status': return cmdStatus(rest);
+    case 'history': return withJsonErrors(rest.includes('--json'), () => cmdHistory(rest));
     case 'whoami': return cmdWhoami(rest);
-    case 'release': return cmdRelease(rest);
+    case 'release': return withJsonErrors(rest.includes('--json'), () => cmdRelease(rest));
     case 'brief': return cmdBrief();
-    case 'help': case '--help': case '-h': case undefined: return cmdHelp();
+    case 'help': case '--help': case '-h': case undefined: return cmdHelp(rest);
     default:
       console.error(c.red(`✖ unknown command "${cmd}"`));
-      cmdHelp();
+      console.error(c.dim(`  Known commands: ${COMMAND_NAMES.join(', ')}`));
+      log(renderHelp());
       process.exit(1);
   }
 }
 
 // Only run when executed directly (so tests can import parseRemoteUrl and the pure helpers).
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().catch((err) => die(err?.stack ?? String(err)));
+  main().catch((err) => {
+    reportError(err);
+    process.exit(1);
+  });
 }

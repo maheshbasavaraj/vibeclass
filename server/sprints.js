@@ -381,7 +381,61 @@ function normalizeNewTask(t) {
   };
 }
 
-/** Per-sprint recap: merged count, points awarded, top student (item 45). */
+function fmtDuration(ms) {
+  const total = Math.max(0, Math.round(Number(ms) / 1000));
+  if (total < 60) return `${total}s`;
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return s ? `${m}m ${s}s` : `${m}m`;
+}
+
+/**
+ * Heuristic kudos for the sprint recap (wave 2): always available, even with no LLM.
+ * Built from real numbers so the recap card never looks empty when work was merged.
+ */
+export function synthesizeKudos(byStudent, merged, sprintNumber) {
+  const out = [];
+  const seen = new Set();
+  const push = (name, reason) => {
+    const n = String(name || '').trim();
+    if (!n || seen.has(n) || out.length >= 3) return;
+    seen.add(n);
+    out.push({ student: n, reason: String(reason).slice(0, 220), source: 'heuristic' });
+  };
+  const ranked = [...byStudent.values()].sort(
+    (a, b) => b.points - a.points || b.tasks - a.tasks || String(a.name).localeCompare(String(b.name))
+  );
+  if (ranked[0] && ranked[0].points > 0) {
+    push(
+      ranked[0].name,
+      `Top scorer of sprint ${sprintNumber}: ${ranked[0].points} pts from ${ranked[0].tasks} merged task${ranked[0].tasks === 1 ? '' : 's'}`
+    );
+  }
+  let fastest = null;
+  for (const { t, mergedTs } of merged) {
+    const claimedAt = Number(t.claimedAt) || 0;
+    if (!(claimedAt > 0 && mergedTs > claimedAt)) continue;
+    const ms = mergedTs - claimedAt;
+    if (!fastest || ms < fastest.ms) fastest = { t, ms };
+  }
+  if (fastest && fastest.t.claimedBy) {
+    const name = byStudent.get(fastest.t.claimedBy)?.name || fastest.t.claimedBy;
+    push(name, `Fastest merge: "${fastest.t.title}" claimed → merged in ${fmtDuration(fastest.ms)}`);
+  }
+  const comeback = merged.find(({ t }) => t.submission && (Number(t.submission.attempt) || 0) >= 2);
+  if (comeback && comeback.t.claimedBy) {
+    const name = byStudent.get(comeback.t.claimedBy)?.name || comeback.t.claimedBy;
+    push(name, `Bounce back: kept going after a rejection and merged "${comeback.t.title}" on attempt ${Number(comeback.t.submission.attempt)}`);
+  }
+  const helper = merged.find(({ t }) => byStudent.get(t.claimedBy) && (Number(byStudent.get(t.claimedBy).helpers) || 0) > 0);
+  if (helper && helper.t.claimedBy) {
+    const name = byStudent.get(helper.t.claimedBy)?.name || helper.t.claimedBy;
+    push(name, `Paired up with the AI helper and shipped "${helper.t.title}"`);
+  }
+  return out;
+}
+
+/** Per-sprint recap: merged count, points awarded, podium, top student + kudos (item 45, wave 2). */
 function computeSprintRecap(state, sp, sprintNumber, summary) {
   const sprintStart = Number(sp.startedAt) || 0;
   const merged = [];
@@ -393,15 +447,15 @@ function computeSprintRecap(state, sp, sprintNumber, summary) {
       if (h && h.event === 'merged') mergedTs = Math.max(mergedTs, Number(h.ts) || 0);
     }
     const belongs = sprintStart > 0 ? mergedTs >= sprintStart : Number(t.sprint) === sprintNumber;
-    if (belongs) merged.push(t);
+    if (belongs) merged.push({ t, mergedTs });
   }
   let pointsAwarded = 0;
   const byStudent = new Map();
-  for (const t of merged) {
+  for (const { t } of merged) {
     const pts = Number(t.points) || 0;
     pointsAwarded += pts;
     if (!t.claimedBy) continue;
-    const cur = byStudent.get(t.claimedBy) || { id: t.claimedBy, name: t.claimedBy, points: 0, tasks: 0 };
+    const cur = byStudent.get(t.claimedBy) || { id: t.claimedBy, name: t.claimedBy, points: 0, tasks: 0, helpers: 0 };
     cur.points += pts;
     cur.tasks += 1;
     byStudent.set(t.claimedBy, cur);
@@ -410,17 +464,34 @@ function computeSprintRecap(state, sp, sprintNumber, summary) {
   for (const entry of byStudent.values()) {
     const s = students.find((x) => x && x.id === entry.id);
     if (s && s.name) entry.name = s.name;
+    entry.helpers = s ? Math.max(0, Number(s.helpers) || 0) : 0;
   }
-  const topStudent =
-    [...byStudent.values()].sort(
-      (a, b) => b.points - a.points || b.tasks - a.tasks || String(a.name).localeCompare(String(b.name))
-    )[0] || null;
+  const ranked = [...byStudent.values()].sort(
+    (a, b) => b.points - a.points || b.tasks - a.tasks || String(a.name).localeCompare(String(b.name))
+  );
+  const topStudent = ranked[0] || null;
+  const podium = ranked.slice(0, 3).map((s, i) => ({ rank: i + 1, studentId: s.id, name: s.name, points: s.points, tasks: s.tasks }));
+  const mergedTasks = merged.slice(-20).map(({ t, mergedTs }) => {
+    const claimedAt = Number(t.claimedAt) || 0;
+    const sub = t.submission && typeof t.submission === 'object' ? t.submission : null;
+    return {
+      id: t.id,
+      title: t.title,
+      points: Number(t.points) || 0,
+      studentId: t.claimedBy || null,
+      mergedAt: mergedTs || null,
+      ms: claimedAt > 0 && mergedTs > claimedAt ? mergedTs - claimedAt : null,
+      attempt: sub ? Number(sub.attempt) || null : null,
+    };
+  });
   return {
     sprint: sprintNumber,
     mergedCount: merged.length,
     pointsAwarded,
     topStudent,
-    mergedTasks: merged.slice(-20).map((t) => ({ id: t.id, title: t.title, points: Number(t.points) || 0, studentId: t.claimedBy || null })),
+    podium,
+    mergedTasks,
+    suggestedKudos: synthesizeKudos(byStudent, merged, sprintNumber),
     at: summary.at,
   };
 }
@@ -461,10 +532,15 @@ export async function runManagerReview() {
     if (epoch !== sessionEpoch) return result;
 
     const fallbackSummary = sprintNumber ? `Sprint ${sprintNumber} complete.` : 'Review complete.';
+    const cleanKudos = (Array.isArray(result.kudos) ? result.kudos : [])
+      .filter((k) => k && typeof k === 'object')
+      .map((k) => ({ student: String(k.student ?? k.name ?? '').slice(0, 60), reason: String(k.reason ?? '').slice(0, 240) }))
+      .filter((k) => k.student && k.reason)
+      .slice(0, 8);
     const summary = {
-      summary: String(result.summary || '').trim() || fallbackSummary,
-      kudos: Array.isArray(result.kudos) ? result.kudos : [],
-      tips: Array.isArray(result.tips) ? result.tips : [],
+      summary: String(result.summary || '').trim().slice(0, 2000) || fallbackSummary,
+      kudos: cleanKudos,
+      tips: (Array.isArray(result.tips) ? result.tips : []).map((t) => String(t).slice(0, 300)).filter(Boolean).slice(0, 6),
       source: result.source || 'heuristic',
       at: Date.now(),
       sprint: sprintNumber,
@@ -474,12 +550,39 @@ export async function runManagerReview() {
       .filter(Boolean)
       .slice(0, 8);
 
+    let mvpName = null;
     try {
       await mutate((state) => {
         if (epoch !== sessionEpoch) return;
         const sp = state.session.sprint;
         try {
-          summary.recap = computeSprintRecap(state, sp, sprintNumber, summary);
+          const recap = computeSprintRecap(state, sp, sprintNumber, summary);
+          // No LLM kudos? Synthesize them from the real numbers so the recap card is never empty.
+          if (!summary.kudos.length && Array.isArray(recap.suggestedKudos) && recap.suggestedKudos.length) {
+            summary.kudos = recap.suggestedKudos;
+            summary.kudosSource = 'heuristic';
+          }
+          delete recap.suggestedKudos;
+          // Crown the sprint's top scorer with the Sprint MVP badge (once per sprint).
+          if (recap.topStudent && recap.topStudent.points > 0) {
+            const top = Object.values(state.students || {}).find((s) => s && s.id === recap.topStudent.id);
+            if (top) {
+              if (!Array.isArray(top.badges)) top.badges = [];
+              const already = top.badges.some((b) => b && b.id === 'sprint_mvp' && Number(b.sprint) === sprintNumber);
+              if (!already) {
+                top.badges.push({ id: 'sprint_mvp', at: Date.now(), sprint: sprintNumber });
+                mvpName = top.name;
+                recap.mvp = { studentId: top.id, name: top.name, points: recap.topStudent.points };
+                addActivity(state, {
+                  type: 'review',
+                  text: `🏆 ${top.name} is Sprint ${sprintNumber} MVP — ${recap.topStudent.points} pts`,
+                  student: top.name,
+                  level: 'fun',
+                });
+              }
+            }
+          }
+          summary.recap = recap;
         } catch {}
         sp.reviewSummary = summary;
         state.session.lastReview = summary;
@@ -500,6 +603,9 @@ export async function runManagerReview() {
           level: 'good',
         });
       });
+      if (mvpName) {
+        toast(`🏆 ${mvpName} is Sprint ${sprintNumber} MVP!`, 'fun', { student: mvpName, badge: 'sprint_mvp', celebration: true });
+      }
       toast(`📝 Sprint ${sprintNumber} review ready`, 'good', { sound: 'review' });
       broadcastState();
     } catch {}
@@ -522,7 +628,11 @@ export async function resetSession() {
         st.points = 0;
         st.completed = 0;
         st.helpers = 0;
+        st.badges = []; // badges are tied to the run they were earned in
       }
+      state.kudos = [];
+      if (!state.counters) state.counters = { task: 0, activity: 0, submission: 0, kudos: 0 };
+      state.counters.kudos = 0;
       const sp = state.session.sprint;
       sp.number = 0;
       sp.phase = 'lobby';

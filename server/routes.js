@@ -14,6 +14,7 @@ import {
   slugify,
   transitionTask,
   addHistory,
+  badgeSummary,
 } from './state.js';
 import { toast } from './events.js';
 import {
@@ -264,6 +265,7 @@ const API_ROUTE_TABLE = [
   ['GET', '/state'],
   ['GET', '/tasks'],
   ['GET', '/leaderboard'],
+  ['GET', '/students/:id'],
   ['GET', '/live/history'],
   ['POST', '/join'],
   ['GET', '/tasks/:id/brief'],
@@ -285,7 +287,9 @@ const API_ROUTE_TABLE = [
   ['POST', '/teacher/review'],
   ['POST', '/teacher/rollback'],
   ['POST', '/teacher/reset'],
+  ['GET', '/teacher/queue'],
   ['POST', '/teacher/students/:id/kick'],
+  ['POST', '/teacher/students/:id/kudos'],
 ];
 
 const API_ROUTES = API_ROUTE_TABLE.map(([method, pattern]) => {
@@ -405,6 +409,76 @@ export function createRoutes() {
       const snap = publicSnapshot();
       const leaderboard = (snap.leaderboard || []).map((row, i) => ({ rank: i + 1, ...row }));
       res.json({ leaderboard, updatedAt: snap.serverNow });
+    })
+  );
+
+  // Public student profile (wave 2): rank, badges + progress, merged work, kudos.
+  api.get(
+    '/students/:id',
+    h(async (req, res) => {
+      const sid = String(req.params.id || '').trim().slice(0, 24);
+      if (!sid) return res.status(400).json({ error: 'Invalid student id' });
+      const st = getState();
+      const snap = publicSnapshot();
+      const entry = (snap.students || []).find((s) => s.id === sid);
+      if (!entry) return res.status(404).json({ error: 'Student not found' });
+      const raw = Object.values(st.students || {}).find((s) => s && s.id === sid) || null;
+      const rank = (snap.leaderboard || []).findIndex((r) => r.id === sid) + 1;
+
+      const active = (snap.tasks || []).find(
+        (t) => t && t.claimedBy === sid && ['claimed', 'submitted', 'gating', 'rejected'].includes(t.status)
+      );
+      const mergedTasks = [];
+      for (const t of st.tasks || []) {
+        if (!t || t.status !== 'merged' || t.claimedBy !== sid) continue;
+        let mergedAt = 0;
+        for (const hst of Array.isArray(t.history) ? t.history : []) {
+          if (hst && hst.event === 'merged') mergedAt = Math.max(mergedAt, Number(hst.ts) || 0);
+        }
+        mergedTasks.push({
+          id: t.id,
+          title: t.title,
+          points: Number(t.points) || 0,
+          difficulty: t.difficulty,
+          sprint: Number(t.sprint) || null,
+          mergedSha: t.mergedSha || null,
+          mergedAt: mergedAt || null,
+          attempt: t.submission ? Number(t.submission.attempt) || null : null,
+        });
+      }
+      mergedTasks.sort((a, b) => (b.mergedAt || 0) - (a.mergedAt || 0));
+
+      const badges = raw ? badgeSummary(st, raw) : { badges: [], badgeProgress: [] };
+      const kudos = (Array.isArray(st.kudos) ? st.kudos : [])
+        .filter((k) => k && k.studentId === sid)
+        .slice(-5)
+        .reverse()
+        .map((k) => ({ reason: k.reason, points: k.points, ts: k.ts, sprint: k.sprint }));
+
+      return res.json({
+        student: {
+          id: entry.id,
+          name: entry.name,
+          color: entry.color,
+          points: entry.points,
+          completed: entry.completed,
+          helpers: entry.helpers,
+          online: !!entry.online,
+          joinedAt: raw ? Number(raw.joinedAt) || null : null,
+          badges: badges.badges,
+          badgeCount: badges.badges.length,
+        },
+        rank: rank || null,
+        totalStudents: (snap.students || []).length,
+        activeTask: active
+          ? { id: active.id, title: active.title, status: active.status, points: active.points, difficulty: active.difficulty }
+          : null,
+        mergedTasks,
+        badgeProgress: badges.badgeProgress,
+        badgeCatalog: snap.badgeCatalog || [],
+        kudos,
+        serverNow: snap.serverNow,
+      });
     })
   );
 
@@ -802,6 +876,7 @@ export function createRoutes() {
         getState().tasks.find(
           (t) => t.claimedBy === st.id && ['claimed', 'submitted', 'gating', 'rejected'].includes(t.status)
         ) || null;
+      const badges = badgeSummary(getState(), st);
       return res.json({
         student: {
           id: st.id,
@@ -810,7 +885,11 @@ export function createRoutes() {
           points: Number(st.points) || 0,
           completed: Number(st.completed) || 0,
           helpers: Number(st.helpers) || 0,
+          badges: badges.badges,
+          badgeCount: badges.badges.length,
         },
+        badgeProgress: badges.badgeProgress,
+        badgeCatalog: badges.badgeCatalog,
         task,
       });
     })
@@ -830,6 +909,73 @@ export function createRoutes() {
         }
       }
       return res.status(401).json({ error: 'Invalid PIN' });
+    })
+  );
+
+  // Gate queue details for the teacher (wave 2): live jobs from merge-queue + tasks in flight.
+  api.get(
+    '/teacher/queue',
+    h(async (req, res) => {
+      if (!requireTeacher(req, res)) return;
+      const st = getState();
+      const now = Date.now();
+      let rawJobs = [];
+      try {
+        const mq = await loadMod('./merge-queue.js');
+        if (typeof mq.getQueueJobs === 'function') rawJobs = mq.getQueueJobs() || [];
+      } catch {}
+      const names = new Map();
+      for (const s of Object.values(st.students || {})) {
+        if (s && s.id) names.set(s.id, s.name);
+      }
+      const tasksByBranch = new Map();
+      for (const t of st.tasks || []) {
+        if (t && t.branch) tasksByBranch.set(t.branch, t);
+      }
+      const jobs = (Array.isArray(rawJobs) ? rawJobs : []).map((j, i) => {
+        const t = j && j.branch ? tasksByBranch.get(j.branch) : null;
+        const enq = Number(j && j.enqueuedAt) || now;
+        return {
+          position: i + 1,
+          status: j && j.status === 'running' ? 'running' : 'pending',
+          sha: j && j.sha ? String(j.sha).slice(0, 12) : null,
+          branch: (j && j.branch) || null,
+          taskId: t ? t.id : null,
+          taskTitle: t ? t.title : null,
+          studentId: t ? t.claimedBy || null : null,
+          studentName: t && t.claimedBy ? names.get(t.claimedBy) || null : null,
+          enqueuedAt: enq,
+          waitMs: Math.max(0, now - enq),
+        };
+      });
+      const running = jobs.filter((j) => j.status === 'running').length;
+      const queuedBranches = new Set(jobs.map((j) => j.branch).filter(Boolean));
+      const gating = [];
+      for (const t of st.tasks || []) {
+        if (!t || !['submitted', 'gating'].includes(t.status)) continue;
+        const sub = t.submission && typeof t.submission === 'object' ? t.submission : null;
+        gating.push({
+          id: t.id,
+          title: t.title,
+          status: t.status,
+          branch: t.branch || null,
+          studentId: t.claimedBy || null,
+          studentName: t.claimedBy ? names.get(t.claimedBy) || null : null,
+          sha: sub && sub.sha ? String(sub.sha).slice(0, 12) : null,
+          attempt: sub ? Number(sub.attempt) || null : null,
+          submittedAt: sub ? Number(sub.at) || null : null,
+          queued: !!(t.branch && queuedBranches.has(t.branch)),
+        });
+      }
+      return res.json({
+        depth: jobs.length,
+        pending: Math.max(0, jobs.length - running),
+        running,
+        jobs,
+        gating,
+        updatedAt: now,
+        serverNow: now,
+      });
     })
   );
 
@@ -1119,6 +1265,62 @@ export function createRoutes() {
       if (!requireTeacher(req, res)) return;
       await resetSession();
       return res.json({ ok: true });
+    })
+  );
+
+  // Teacher kudos (wave 2): shout-out (+ optional bonus points) for a student, with a toast.
+  api.post(
+    '/teacher/students/:id/kudos',
+    h(async (req, res) => {
+      if (!requireTeacher(req, res)) return;
+      const sid = String(req.params.id || '').trim().slice(0, 24);
+      if (!sid) return res.status(400).json({ error: 'Invalid student id' });
+      const b = req.body || {};
+      if (b.reason != null && typeof b.reason !== 'string') {
+        return res.status(400).json({ error: 'reason must be a string' });
+      }
+      const reason =
+        String(b.reason == null ? '' : b.reason)
+          .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 140) || 'Great work!';
+      const pointsRaw = Number(b.points);
+      const points = Number.isFinite(pointsRaw) ? Math.min(50, Math.max(0, Math.round(pointsRaw))) : 0;
+      const outcome = await mutate((state) => {
+        const holder = Object.values(state.students || {}).find((s) => s && s.id === sid);
+        if (!holder) return { status: 404, error: 'Student not found' };
+        if (points > 0) holder.points = Math.max(0, Math.round(Number(holder.points) || 0)) + points;
+        if (!state.counters) state.counters = { task: 0, activity: 0, submission: 0, kudos: 0 };
+        const nextId = Math.max(0, Math.round(Number(state.counters.kudos) || 0)) + 1;
+        state.counters.kudos = nextId;
+        const kudos = {
+          id: nextId,
+          ts: Date.now(),
+          studentId: holder.id,
+          student: holder.name,
+          reason,
+          points,
+          sprint: Math.max(0, Math.round(Number(state.session.sprint.number) || 0)),
+        };
+        if (!Array.isArray(state.kudos)) state.kudos = [];
+        state.kudos.push(kudos);
+        if (state.kudos.length > 100) state.kudos.splice(0, state.kudos.length - 100);
+        addActivity(state, {
+          type: 'review',
+          text: `🌟 Kudos for ${holder.name}: ${reason}${points > 0 ? ` (+${points} pts)` : ''}`,
+          student: holder.name,
+          level: 'good',
+        });
+        return { status: 200, kudos, name: holder.name };
+      });
+      if (outcome.status !== 200) return res.status(outcome.status).json({ error: outcome.error });
+      toast(`🌟 Kudos for ${outcome.name} — ${outcome.kudos.reason}`, 'fun', {
+        student: outcome.name,
+        kudos: true,
+        celebration: true,
+      });
+      return res.json({ ok: true, kudos: outcome.kudos });
     })
   );
 

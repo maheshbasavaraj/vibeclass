@@ -93,11 +93,12 @@ You're live. Students now join from their devices.
 4. **Enter the repo and claim a task**:
    ```bash
    cd class-app
+   node vibe.mjs tasks                  # see claimable backlog ids (--all for the whole board)
    node vibe.mjs start --task <id>      # id from the Task Board (backlog column)
    ```
-   This claims the task on the server, writes `TASK.md`, fetches `origin/main`, and checks out the branch `task-<id>-<slug>`.
+   `tasks` prints the current phase, each task's id / title / points / difficulty and marks the one you already hold. `start` claims the task on the server, writes `TASK.md`, fetches `origin/main`, and checks out the branch `task-<id>-<slug>`.
 5. **Implement it — inside the allowed files only**:
-   - Read `TASK.md` (spec, acceptance criteria, `allowedFiles`) and `AGENTS.md` (rules for student agents).
+   - Read `TASK.md` (spec, acceptance criteria, the exact `allowedFiles` globs, and the *Never edit* list) and `AGENTS.md` (rules for student agents).
    - Use any editor or agent you like (Claude Code, Codex, Cursor, Antigravity, Hermes, vim…). Point it at `AGENTS.md` and `TASK.md`.
    - Only files matching `TASK.md`'s *Allowed files* may change. Never edit `src/main.js`, `index.html`, `scripts/`, `package.json`, `vibe.mjs`, `AGENTS.md`, or `dist/`.
    - Sample features to copy the pattern from: `src/features/clock.js`, `src/features/notes.js`; tests in `test/`.
@@ -110,21 +111,24 @@ You're live. Students now join from their devices.
    node vibe.mjs submit --dry-run                 # scope check + build + tests, no commit, no push
    node vibe.mjs submit -m "feat: add todo widget"
    ```
-   `submit` runs the same checks again (abort on failure unless `--force`), commits everything, and pushes your branch to the gate.
+   `submit` runs the same checks again (abort on failure unless `--force`), commits everything, and pushes your branch to the gate. Add `--json` to either form to get one machine-readable object (`{ ok, scope, build, tests, pushed, hints, … }`, exit code 1 when a check fails) — handy for agents.
 8. **Watch the gate**:
    ```bash
-   node vibe.mjs status                           # verdict, reason, per-check results
-   node vibe.mjs status --json                    # same, machine-readable for agents
+   node vibe.mjs status                           # verdict, reason, per-check results, next-step hints
+   node vibe.mjs status --json                    # same + failedChecks + hints: [{ check, hint }]
+   node vibe.mjs history                          # your recent gate results + the active task timeline
    ```
-   Approved → your feature is merged and live in the preview. Rejected → read the reason, fix, build/test, `submit` again.
+   Approved → your feature is merged and live in the preview. Rejected → `status` prints a **What to do next** block naming each failed check and the exact local command to re-run (e.g. `tests` → `node --test test/`, `merge` → `git rebase origin/main`), then fix, build/test, `submit` again. `status --json` has the same info as `failedChecks` and `hints`.
 
 Useful at any time:
 
 ```bash
-node vibe.mjs whoami                # your id, name, points, merged count, active task
-node vibe.mjs brief                 # print TASK.md
-node vibe.mjs release               # give your claimed task back to the backlog (not while gating)
-node vibe.mjs help
+node vibe.mjs tasks [--all] [--json]  # task board: backlog + your task (phase printed first)
+node vibe.mjs history [--limit N]     # latest gate result per task, newest first (+ --json)
+node vibe.mjs whoami [--json]         # your id, name, points, merged count, active task
+node vibe.mjs brief                   # print TASK.md
+node vibe.mjs release [--json]        # give your claimed task back to the backlog (not while gating)
+node vibe.mjs help                    # every command; `node vibe.mjs help submit` for one command
 ```
 
 > No local tooling? The dashboard task card offers an **AI helper** that drafts the feature on your branch and sends it through the same gate (`POST /api/tasks/:id/spawn-helper`, 1 call per 90 s).
@@ -153,7 +157,9 @@ Teacher controls: **⏸ Pause**, **▶ Resume**, **＋1 min**, **⏹ End now** (
 | `Tasks can only be claimed during a sprint` (409) | The sprint is in `lobby`, `freeze`, `review` or `between`. Wait for the teacher to start the next one. |
 | `You already have an active task (#N …)` (409) | Submit or release it first: `node vibe.mjs submit` or `node vibe.mjs release`. |
 | `current branch "main" is not a task branch` | You are on `main`. `node vibe.mjs start --task <id>` checks out your task branch. |
-| `scope check failed` / gate rejects with *out of scope* | You changed a file that does not match `allowedFiles`. Revert it (`git checkout -- <file>` / delete it) and keep to the listed files. |
+| `scope check failed` / gate rejects with *out of scope* | You changed a file that does not match `allowedFiles`. Revert it (`git checkout -- <file>` / delete it) and keep to the listed files. `node vibe.mjs tasks --all --json` and `TASK.md` list the exact globs. |
+| Gate rejects — not sure what to fix | Run `node vibe.mjs status` (or `status --json`): the **What to do next** block names each failed check with the command to re-run locally. `node vibe.mjs history` shows earlier attempts. |
+| `node vibe.mjs tasks` lists nothing claimable | No backlog tasks, or the phase is not `sprint` (the phase is printed on the first line). Try `--all`, wait for the next sprint review, or run `node vibe.mjs history` to see your own task. |
 | Gate rejects: *merge conflict* | `main` moved. Run `git fetch origin && git rebase origin/main`, resolve conflicts, then `node vibe.mjs submit` again. |
 | `push failed` with *Direct pushes to main are not allowed* | Push your task branch only: `node vibe.mjs submit` (it pushes `HEAD:task-<id>-<slug>`). |
 | Build fails with *missing function export "mount"* | Every feature in `src/features/*.js` must export `id`, `title` and a `mount` function. |

@@ -177,6 +177,7 @@ function stateSignature(snap) {
       activity: snap.activity,
       live: snap.live,
       queue: snap.queue,
+      kudos: snap.kudos,
     });
   } catch {
     return '';

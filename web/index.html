@@ -71,7 +71,8 @@
       </div>
 
       <div class="top-right">
-        <button type="button" class="icon-btn" id="sound-btn" aria-pressed="false" aria-label="Toggle sound" title="Sound off — click to enable blips">🔇</button>
+        <button type="button" class="icon-btn" id="shortcuts-btn" aria-label="Keyboard shortcuts" aria-keyshortcuts="?" aria-haspopup="dialog" title="Keyboard shortcuts (?)">⌨</button>
+        <button type="button" class="icon-btn" id="sound-btn" aria-pressed="false" aria-keyshortcuts="m" aria-label="Toggle sound" title="Sound off — click to enable blips">🔇</button>
         <div class="identity" id="identity"></div>
       </div>
     </header>
@@ -187,6 +188,16 @@
           </div>
         </section>
 
+        <section class="panel history-panel" aria-label="Deploy history">
+          <div class="panel-head">
+            <h2 class="panel-title">Deploy History</h2>
+            <span class="badge" id="history-count">0 deploys</span>
+            <span class="panel-hint" id="history-hint"></span>
+          </div>
+          <ol class="deploy-list" id="deploy-list"></ol>
+          <div class="deploy-empty" id="deploy-empty" hidden>No deploys yet — the first merged task goes live here, and the teacher can roll back to any earlier build.</div>
+        </section>
+
         <section class="panel health-panel" aria-label="Sprint health">
           <div class="panel-head">
             <h2 class="panel-title">Sprint Health</h2>
@@ -262,6 +273,25 @@
         <button type="submit" class="btn primary big" id="teacher-btn">Unlock controls</button>
       </form>
       <div class="join-error" id="teacher-error" role="alert" hidden></div>
+    </div>
+  </div>
+
+  <!-- Keyboard shortcuts -->
+  <div class="overlay" id="keys-modal" hidden role="dialog" aria-modal="true" aria-labelledby="keys-title">
+    <div class="modal-card">
+      <button class="modal-x" type="button" data-close="keys-modal" aria-label="Close">✕</button>
+      <div class="modal-icon keys-icon" aria-hidden="true">⌨️</div>
+      <h2 id="keys-title" class="modal-title">Keyboard shortcuts</h2>
+      <p class="modal-sub">These keys work anywhere outside a text field. Press <kbd>?</kbd> to open or close this list.</p>
+      <dl class="keys-list" id="keys-list">
+        <div class="keys-row"><dt><kbd>?</kbd></dt><dd>Open or close this shortcut list</dd></div>
+        <div class="keys-row"><dt><kbd>M</kbd></dt><dd>Mute or unmute the sound blips</dd></div>
+        <div class="keys-row"><dt><kbd>J</kbd></dt><dd>Open the join form (when not joined)</dd></div>
+        <div class="keys-row"><dt><kbd>T</kbd></dt><dd>Teacher sign in (when locked)</dd></div>
+        <div class="keys-row"><dt><kbd>L</kbd></dt><dd>Open the live app in a new tab</dd></div>
+        <div class="keys-row"><dt><kbd>R</kbd></dt><dd>Refresh the state from the server</dd></div>
+        <div class="keys-row"><dt><kbd>Esc</kbd></dt><dd>Close the open dialog</dd></div>
+      </dl>
     </div>
   </div>
 

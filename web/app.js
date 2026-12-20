@@ -96,7 +96,7 @@ const cam = (id) => id.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 const IDS = [
   'bg-fx', 'fx-layer', 'confetti', 'toasts', 'reconnect-banner', 'reconnect-text',
   'timer-wrap', 'timer-ring', 'timer-num', 'timer-sub', 'sprint-no', 'phase-pill', 'phase-label',
-  'phase-note', 'queue-chip', 'queue-text', 'conn', 'conn-text', 'sound-btn', 'identity',
+  'phase-note', 'queue-chip', 'queue-text', 'conn', 'conn-text', 'sound-btn', 'shortcuts-btn', 'identity',
   'teacher-panel', 'teacher-logout', 'goal-input', 'goal-decompose', 'goal-note', 'manual-add',
   'mt-title', 'mt-desc', 'mt-accept', 'mt-files', 'mt-points', 'mt-diff', 'mt-add',
   'cfg-duration', 'cfg-duration-apply', 'cfg-ai', 'cfg-autonext',
@@ -105,10 +105,12 @@ const IDS = [
   'board-count', 'board-hint', 'board-cols',
   'live-badge', 'live-sha', 'live-time', 'live-open', 'preview-frame', 'preview-empty', 'live-frame',
   'preview-flash', 'health-badge', 'health-grid', 'health-audit',
+  'history-count', 'history-hint', 'deploy-list', 'deploy-empty',
   'leader-count', 'leader-list', 'leader-empty', 'recap-panel', 'recap-when', 'recap-body', 'activity-list',
   'join-overlay', 'join-peek', 'join-form', 'join-name', 'join-btn', 'join-error', 'open-teacher',
   'spectate-btn', 'teacher-modal', 'teacher-form', 'teacher-pin', 'teacher-btn', 'teacher-error',
   'cmd-modal', 'cmd-title', 'cmd-task-id', 'cmd-sub', 'cmd-list', 'cmd-note', 'cmd-copy-all',
+  'keys-modal', 'keys-list',
 ];
 
 const dom = {};
@@ -234,6 +236,19 @@ let lastSecond = -1;
 let missingMeCount = 0;
 let goalDirty = false;
 let cmdSeq = 0;
+
+// Deploy history (GET /api/live/history): { current, history: [{sha, deployedAt, dir?}] }
+let deployHistory = null;
+let historyLoading = false;
+let historySig = '';
+let historySeenSha = null; // last live sha we fetched history for
+
+// Sprint countdown warnings: one 60s + one 30s toast per sprint clock.
+let countdown = { key: '', warned60: false, warned30: false };
+
+// Previous task statuses (detects "my task just merged" for the personal celebration).
+let prevTaskStatus = new Map();
+const celebratedMerges = new Set();
 
 const briefCache = new Map();
 const recentToasts = new Map();
@@ -500,6 +515,7 @@ function onWsDeploy(d) {
   const data = d && typeof d === 'object' ? d : {};
   flashPreview();
   blip('good');
+  loadDeployHistory();
   if (data.sha && state && state.live && state.live.sha !== data.sha) {
     refreshState().catch(() => {});
   }
@@ -876,6 +892,7 @@ function applyState(data) {
   if (!state.session.sprint || typeof state.session.sprint !== 'object') state.session.sprint = {};
 
   checkIdentityAgainstState();
+  detectMyMerge(state.tasks);
 
   const sp = state.session.sprint;
   const num = Number(sp.number) || 0;
@@ -888,10 +905,47 @@ function applyState(data) {
   renderActivity();
   renderHealth();
   renderLive();
+  renderDeployHistory();
   renderIdentity();
   renderPeek();
   renderTeacher();
   updateTimer();
+
+  // Live build changed (merge, deploy or rollback) → pull the deploy history again.
+  const liveSha = state.live && state.live.sha ? String(state.live.sha) : '';
+  if (historySeenSha === null) historySeenSha = liveSha;
+  else if (liveSha !== historySeenSha) {
+    historySeenSha = liveSha;
+    loadDeployHistory();
+  }
+}
+
+/** Celebrate when a task claimed by me flips to merged while I am watching. */
+function detectMyMerge(tasks) {
+  const prev = prevTaskStatus;
+  const next = new Map();
+  for (const t of tasks || []) {
+    if (t && t.id != null) next.set(t.id, String(t.status || ''));
+  }
+  prevTaskStatus = next;
+  // Forget tasks that no longer exist (session reset) so reused ids can celebrate again.
+  for (const id of celebratedMerges) {
+    if (!next.has(id)) celebratedMerges.delete(id);
+  }
+  if (!me || !me.id || !prev.size) return;
+  for (const t of tasks || []) {
+    if (!t || t.claimedBy !== me.id || t.status !== 'merged') continue;
+    const before = prev.get(t.id);
+    if (!before || before === 'merged') continue;
+    if (celebratedMerges.has(t.id)) continue;
+    celebratedMerges.add(t.id);
+    const pts = Number(t.points) || 0;
+    const label = t.title ? `"${t.title}"` : `#${t.id}`;
+    showToast(`🎉 Your task ${label} is merged and live!${pts ? ` +${pts} pts` : ''}`, 'good', { dedupe: false });
+    blip('merge');
+    confettiBurst();
+    fxBurst(['🎉', '🚀', '⭐', '🏆'], 12);
+  }
 }
 
 function checkIdentityAgainstState() {
@@ -1017,6 +1071,8 @@ function updateTimer() {
     dom.phaseLabel.textContent = label;
   }
 
+  checkCountdown(info, sp);
+
   const note = phaseNoteText(info, sp);
   if (timerCache.note !== note && dom.phaseNote) {
     timerCache.note = note;
@@ -1027,6 +1083,30 @@ function updateTimer() {
   if (title !== lastTitle) {
     lastTitle = title;
     document.title = title;
+  }
+}
+
+/** Toast + blip once at 60s and once at 30s left in a live sprint clock. */
+function checkCountdown(info, sp) {
+  if (info.phase !== 'sprint' || info.paused || info.remaining == null) {
+    if (info.phase !== 'sprint') countdown = { key: '', warned60: false, warned30: false };
+    return;
+  }
+  // A new sprint number or a moved clock (resume / extend) re-arms both warnings.
+  const key = `${(sp && Number(sp.number)) || 0}|${sp && sp.endsAt != null ? sp.endsAt : 'x'}`;
+  if (key !== countdown.key) countdown = { key, warned60: false, warned30: false };
+  if (info.remaining <= 30000 && info.remaining > 0) {
+    if (!countdown.warned30) {
+      countdown.warned30 = true;
+      countdown.warned60 = true;
+      toast('⏰ 30 seconds left — push your branch now!', 'warn');
+      fxBurst(['⏰', '⚡', '🔥'], 5);
+    }
+  } else if (info.remaining <= 60000 && info.remaining > 30000) {
+    if (!countdown.warned60) {
+      countdown.warned60 = true;
+      toast('⏳ Under a minute left — wrap up and push.', 'warn');
+    }
   }
 }
 
@@ -1063,8 +1143,16 @@ function boardSig() {
   const sp = (state && state.session && state.session.sprint) || {};
   const t = (state && state.tasks ? state.tasks : []).map((x) => {
     const sub = x.submission && typeof x.submission === 'object' ? x.submission : null;
-    const checks = sub && Array.isArray(sub.checks) ? sub.checks.map((c) => `${c && c.name}:${c && c.ok ? 1 : 0}`).join(',') : '';
-    return [x.id, x.status, x.claimedBy || '', x.points, x.difficulty, x.title, x.branch, Array.isArray(x.allowedFiles) ? x.allowedFiles.length : 0, sub ? `${sub.verdict}:${sub.reason || ''}:${sub.attempt || 0}:${checks}` : '', x.mergedSha || ''].join('~');
+    const checks = sub && Array.isArray(sub.checks)
+      ? sub.checks.map((c) => `${c && c.name}:${c && c.ok ? 1 : 0}:${String((c && c.detail) || '').slice(0, 160)}:${Number(c && c.ms) || 0}`).join(',')
+      : '';
+    const rev = sub && sub.review && typeof sub.review === 'object' ? sub.review : null;
+    const issues = rev && Array.isArray(rev.issues)
+      ? rev.issues.map((i) => `${i && i.severity}:${i && i.file || ''}:${i && i.message || ''}`).join(';')
+      : '';
+    const reviewSum = rev && rev.summary ? String(rev.summary).slice(0, 120) : '';
+    const subSig = sub ? `${sub.verdict}:${sub.reason || ''}:${sub.attempt || 0}:${sub.sha || ''}:${checks}:${issues}:${reviewSum}` : '';
+    return [x.id, x.status, x.claimedBy || '', x.claimedAt || '', x.points, x.difficulty, x.title, x.branch, Array.isArray(x.allowedFiles) ? x.allowedFiles.length : 0, subSig, x.mergedSha || ''].join('~');
   });
   return [sp.phase || '', me && me.id ? me.id : '', teacherToken ? 'T' : '', t.join('|')].join('||');
 }
@@ -1173,24 +1261,50 @@ function taskCard(task, myActive, phase) {
 
   if (status === 'rejected') {
     const reason = (sub && sub.reason) || 'Rejected by the gate — fix and push again.';
+    const meta = [
+      sub && sub.attempt ? `attempt ${sub.attempt}` : '',
+      sub && sub.sha ? `sha ${String(sub.sha).slice(0, 7)}` : '',
+      sub && sub.at ? fmtAgo(sub.at) : '',
+    ].filter(Boolean).join(' · ');
     children.push(h('div', { class: 'reject-box' },
       h('span', { class: 'reject-icon', text: '⚠️', 'aria-hidden': 'true' }),
-      h('span', { class: 'reject-text', text: String(reason) })
+      h('div', { class: 'reject-body' },
+        h('span', { class: 'reject-text', text: String(reason) }),
+        meta ? h('span', { class: 'reject-meta mono', text: meta }) : null
+      )
     ));
     const issues = sub && sub.review && Array.isArray(sub.review.issues)
-      ? sub.review.issues.filter((i) => i && i.severity === 'blocker' && i.message).slice(0, 2)
+      ? sub.review.issues.filter((i) => i && i.severity === 'blocker' && i.message).slice(0, 3)
       : [];
     if (issues.length) {
-      children.push(h('ul', { class: 'reject-issues' }, issues.map((i) => h('li', { text: String(i.message) }))));
+      children.push(h('ul', { class: 'reject-issues', 'aria-label': 'Blocking review issues' },
+        issues.map((i) => h('li', { text: `${i.file ? `${i.file}: ` : ''}${String(i.message)}` }))));
     }
+    const reviewSum = sub && sub.review && sub.review.summary ? String(sub.review.summary).trim() : '';
+    if (reviewSum) children.push(h('div', { class: 'reject-review', text: `🧑‍⚖️ ${reviewSum.slice(0, 240)}` }));
   }
 
-  if (sub && Array.isArray(sub.checks) && sub.checks.length) {
-    children.push(h('div', { class: 'checks' }, sub.checks.map((c) => {
-      const name = (c && c.name) || 'check';
-      const ok = !!(c && c.ok);
-      const detail = c && c.detail ? ` — ${c.detail}` : '';
-      const ms = c && Number.isFinite(Number(c.ms)) ? ` (${c.ms} ms)` : '';
+  const checks = sub && Array.isArray(sub.checks) ? sub.checks.filter((c) => c && typeof c === 'object') : [];
+  // Failed gate checks: show the detail inline (not only in a hover tooltip) so the
+  // student can read the reason on the card and fix it.
+  const failedChecks = checks.filter((c) => !c.ok);
+  if (failedChecks.length) {
+    children.push(h('ul', { class: 'gate-fails', 'aria-label': 'Failed gate checks' }, failedChecks.slice(0, 4).map((c) => {
+      const detail = String(c.detail || '').replace(/[ \t]+/g, ' ').trim();
+      const ms = Number(c.ms) > 0 ? ` · ${Math.round(Number(c.ms))} ms` : '';
+      return h('li', { class: 'gate-fail' },
+        h('span', { class: 'gate-fail-name', text: `✕ ${c.name || 'check'}${ms}` }),
+        detail ? h('span', { class: 'gate-fail-detail', text: detail.slice(0, 320) }) : null
+      );
+    })));
+  }
+
+  if (checks.length) {
+    children.push(h('div', { class: 'checks' }, checks.map((c) => {
+      const name = c.name || 'check';
+      const ok = !!c.ok;
+      const detail = c.detail ? ` — ${c.detail}` : '';
+      const ms = Number.isFinite(Number(c.ms)) ? ` (${c.ms} ms)` : '';
       return h('span', {
         class: `check ${ok ? 'ok' : 'fail'}`,
         title: `${name}${detail}${ms}`,
@@ -1229,6 +1343,12 @@ function taskCard(task, myActive, phase) {
     }));
   }
   if (isMine && (status === 'claimed' || status === 'rejected')) {
+    if (status === 'rejected') {
+      actions.push(h('button', {
+        type: 'button', class: 'btn sm primary', title: 'Copy the rejection reason, failed checks and reviewer notes to paste into your AI agent',
+        text: '📋 Copy feedback', onClick: (ev) => copyFeedback(task, ev.currentTarget),
+      }));
+    }
     actions.push(h('button', {
       type: 'button', class: 'btn sm ghost', title: 'Give this task back to the backlog',
       text: '↩ Release', onClick: (ev) => releaseTask(task, ev.currentTarget, false),
@@ -1439,6 +1559,115 @@ function renderLive() {
   liveInitialized = true;
 }
 
+// ----- Deploy history -------------------------------------------------------
+// GET /api/live/history → { current: {sha, deployedAt, url}, history: [{sha, deployedAt, dir?}] }
+// Everyone sees the timeline; only a signed-in teacher gets a rollback button per entry.
+
+function taskForSha(sha) {
+  const key = String(sha || '');
+  if (!key) return null;
+  const tasks = (state && state.tasks) || [];
+  return tasks.find((t) => t && (t.mergedSha === key || (t.submission && t.submission.sha === key))) || null;
+}
+
+async function loadDeployHistory(force = false) {
+  if (historyLoading && !force) return;
+  historyLoading = true;
+  try {
+    const data = await api('/api/live/history', { student: false, teacher: false });
+    if (data && typeof data === 'object') {
+      deployHistory = {
+        current: data.current && typeof data.current === 'object' ? data.current : null,
+        history: Array.isArray(data.history) ? data.history.filter((e) => e && typeof e === 'object' && e.sha) : [],
+      };
+    }
+  } catch { /* keep the last known history; the panel still falls back to state.live */ }
+  historyLoading = false;
+  renderDeployHistory(true);
+  syncTeacherButtons();
+}
+
+function historyEntries() {
+  const liveSha = (state && state.live && state.live.sha) ? String(state.live.sha) : '';
+  const cur = deployHistory && deployHistory.current ? deployHistory.current : null;
+  const activeSha = liveSha || (cur && cur.sha ? String(cur.sha) : '');
+  const hist = deployHistory && Array.isArray(deployHistory.history) ? deployHistory.history : [];
+  const out = [];
+  const seen = new Set();
+  for (const e of hist) {
+    const sha = String((e && e.sha) || '');
+    if (!sha || seen.has(sha)) continue;
+    seen.add(sha);
+    out.push({ sha, deployedAt: Number(e.deployedAt) || 0, current: !!activeSha && sha === activeSha });
+  }
+  if (activeSha && !seen.has(activeSha)) {
+    const live = (state && state.live) || {};
+    out.unshift({ sha: activeSha, deployedAt: Number(live.deployedAt) || Number(cur && cur.deployedAt) || 0, current: true });
+  }
+  return out;
+}
+
+function renderDeployHistory(force = false) {
+  if (!dom.deployList) return;
+  const all = historyEntries();
+  const entries = all.slice(0, 8);
+  const sig = [
+    teacherToken ? 'T' : 'S',
+    entries.map((e) => `${e.sha.slice(0, 12)}:${e.deployedAt}:${e.current ? 1 : 0}:${taskForSha(e.sha) ? taskForSha(e.sha).id : ''}`).join('|'),
+  ].join('~');
+  if (dom.historyCount) dom.historyCount.textContent = `${all.length} deploy${all.length === 1 ? '' : 's'}`;
+  if (dom.historyHint) dom.historyHint.textContent = teacherToken && entries.some((e) => !e.current) ? 'Roll back to any earlier build' : '';
+  if (!force && sig === historySig) return;
+  historySig = sig;
+
+  if (!entries.length) {
+    dom.deployList.replaceChildren();
+    dom.deployList.hidden = true;
+    if (dom.deployEmpty) dom.deployEmpty.hidden = false;
+    return;
+  }
+  dom.deployList.hidden = false;
+  if (dom.deployEmpty) dom.deployEmpty.hidden = true;
+
+  const rows = entries.map((e) => {
+    const short = e.sha.slice(0, 7);
+    const task = taskForSha(e.sha);
+    const when = e.deployedAt ? fmtAgo(e.deployedAt) : '';
+    const kids = [
+      h('span', { class: 'deploy-dot', 'aria-hidden': 'true' }),
+      h('code', { class: 'deploy-sha mono', text: short, title: e.sha }),
+      h('span', { class: 'deploy-when', text: when }),
+      h('span', { class: 'deploy-task', text: task ? `#${task.id} ${task.title || ''}` : '' }),
+    ];
+    if (e.current) kids.push(h('span', { class: 'deploy-live-tag', text: 'LIVE' }));
+    if (teacherToken && !e.current) {
+      kids.push(h('button', {
+        type: 'button', class: 'btn sm ghost deploy-rollback',
+        title: `Roll the live app back to ${short}`,
+        'aria-label': `Roll the live app back to ${short}`,
+        text: '↩ Roll back',
+        onClick: (ev) => rollbackToDeploy(e.sha, task ? (task.title || `task #${task.id}`) : short, ev.currentTarget),
+      }));
+    }
+    return h('li', { class: `deploy-row${e.current ? ' current' : ''}`, dataset: { sha: e.sha } }, kids);
+  });
+  dom.deployList.replaceChildren(...rows);
+}
+
+async function rollbackToDeploy(sha, label, btn) {
+  if (!teacherToken) { toast('Teacher sign-in is required to roll back deploys', 'warn'); return; }
+  if (!sha) return;
+  const short = String(sha).slice(0, 7);
+  if (!confirm(`Roll the live app back to ${short}${label ? ` ("${label}")` : ''}?\n\nEvery screen reloads to that build.`)) return;
+  await runAction(btn, async () => {
+    const res = await api('/api/teacher/rollback', { method: 'POST', body: { sha: String(sha) }, student: false });
+    if (res && res.ok === false) throw new Error(res.error || 'Rollback failed');
+    toast(`↩ Rolled back to ${short}`, 'info');
+    try { await refreshState(); } catch { /* history reload below still runs */ }
+    await loadDeployHistory(true);
+  }, 'Rolling back…');
+}
+
 // ----- Health ---------------------------------------------------------------
 
 function testCounts(t) {
@@ -1570,12 +1799,23 @@ function setDis(btn, on) {
 
 function rollbackTarget() {
   if (!state) return null;
-  const live = state.live || {};
+  const liveSha = state.live && state.live.sha ? String(state.live.sha) : '';
+  // Prefer the real deploy history (GET /api/live/history): the previous entry there
+  // is guaranteed to be a deployed dir the server can actually switch back to.
+  if (deployHistory) {
+    if (!liveSha) return null;
+    const hist = Array.isArray(deployHistory.history) ? deployHistory.history : [];
+    const prev = hist.find((e) => e && e.sha && String(e.sha) !== liveSha);
+    if (!prev) return null;
+    const t = taskForSha(prev.sha);
+    return { sha: String(prev.sha), title: t ? (t.title || `task #${t.id}`) : `deploy ${String(prev.sha).slice(0, 7)}` };
+  }
+  // Fallback before the history request returns: newest merged task that is not live.
   const merged = (state.tasks || [])
-    .filter((t) => t && t.status === 'merged' && t.mergedSha && t.mergedSha !== live.sha)
+    .filter((t) => t && t.status === 'merged' && t.mergedSha && t.mergedSha !== liveSha)
     .sort((a, b) => mergedTime(b) - mergedTime(a));
-  const prev = merged[0];
-  return prev ? { sha: prev.mergedSha, title: prev.title || `task #${prev.id}` } : null;
+  const prevTask = merged[0];
+  return prevTask ? { sha: prevTask.mergedSha, title: prevTask.title || `task #${prevTask.id}` } : null;
 }
 
 function sprintNoteText(sp) {
@@ -1669,8 +1909,10 @@ function setTeacherToken(tok) {
   document.body.classList.toggle('teacher-on', !!teacherToken);
   lastBoardSig = '';
   lastStuSig = '';
+  historySig = '';
   renderTeacher();
   renderIdentity();
+  renderDeployHistory(true);
   if (state) renderBoard();
   connectWS();
 }
@@ -1683,7 +1925,8 @@ function teacherExpired() {
   if (dom.teacherPanel) dom.teacherPanel.hidden = true;
   lastBoardSig = '';
   lastStuSig = '';
-  if (state) { renderBoard(); renderIdentity(); }
+  historySig = '';
+  if (state) { renderBoard(); renderIdentity(); renderDeployHistory(true); }
   showToast('🎓 Teacher session expired — enter the PIN again', 'warn');
   openTeacherModal();
 }
@@ -1780,6 +2023,119 @@ async function kickStudent(s, btn) {
   } finally {
     if (btn) { delete btn.dataset.busy; btn.disabled = false; btn.textContent = '✕'; }
     syncTeacherButtons();
+  }
+}
+
+async function copyFeedback(task, btn) {
+  const sub = task && task.submission && typeof task.submission === 'object' ? task.submission : null;
+  const lines = [
+    `Task #${task.id} — ${task.title || ''}`,
+    `Branch: ${task.branch || ''}`,
+    `Attempt: ${sub && sub.attempt ? sub.attempt : 1}${sub && sub.sha ? ` · sha ${sub.sha}` : ''}`,
+    `Verdict: ${(sub && sub.verdict) || 'rejected'}`,
+    `Reason: ${(sub && sub.reason) || 'Rejected by the gate — fix and push again.'}`,
+    '',
+  ];
+  const checks = sub && Array.isArray(sub.checks) ? sub.checks.filter((c) => c && typeof c === 'object') : [];
+  if (checks.length) {
+    lines.push('Gate checks:');
+    for (const c of checks) {
+      const detail = String(c.detail || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+      lines.push(`  ${c.ok ? '[pass]' : '[FAIL]'} ${c.name || 'check'}${detail ? ` — ${detail}` : ''}`);
+    }
+    lines.push('');
+  }
+  const issues = sub && sub.review && Array.isArray(sub.review.issues) ? sub.review.issues : [];
+  if (issues.length) {
+    lines.push('Reviewer issues:');
+    for (const i of issues) {
+      if (!i) continue;
+      lines.push(`  - ${i.severity ? `[${i.severity}] ` : ''}${i.file ? `${i.file}: ` : ''}${i.message || ''}`);
+    }
+    lines.push('');
+  }
+  const summary = sub && sub.review && sub.review.summary ? String(sub.review.summary).trim() : '';
+  if (summary) lines.push(`Reviewer summary: ${summary}`, '');
+  lines.push('Fix the above, then run: node scripts/build.mjs && node --test test/ && node vibe.mjs submit -m "fix"');
+  const ok = await copyText(lines.join('\n'), btn);
+  if (ok) toast('📋 Rejection feedback copied — paste it into your AI agent', 'info');
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard shortcuts (? help, m sound, j join, t teacher, l live, r refresh)
+// ---------------------------------------------------------------------------
+
+function toggleSound(notify = false) {
+  soundOn = !soundOn;
+  try { localStorage.setItem(LS.sound, soundOn ? '1' : '0'); } catch { /* ignore */ }
+  renderSoundBtn();
+  if (soundOn) { ensureAudio(); blip('good'); }
+  if (notify) toast(soundOn ? '🔊 Sound on' : '🔇 Sound off', 'info');
+}
+
+function openKeysModal() {
+  openModal('keys-modal', '.modal-x');
+}
+
+function isTypingTarget(el) {
+  if (!el || typeof el.closest !== 'function') return false;
+  if (el.isContentEditable) return true;
+  return !!el.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]');
+}
+
+async function manualRefresh() {
+  try {
+    await refreshState();
+    await loadDeployHistory(true);
+    toast('↻ State refreshed', 'info');
+  } catch {
+    toast('Could not reach the server — retrying in the background', 'bad');
+  }
+}
+
+function handleShortcutKey(ev) {
+  if (ev.defaultPrevented || ev.repeat || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  if (isTypingTarget(ev.target)) return;
+  const key = ev.key;
+  const top = topOpenOverlay();
+
+  // '?' toggles the shortcut list (also from the first-visit join overlay).
+  if (key === '?') {
+    ev.preventDefault();
+    if (top && top.id === 'keys-modal') closeModal('keys-modal');
+    else if (!top || top.id === 'join-overlay') openKeysModal();
+    return;
+  }
+  // Any other dialog owns the keyboard until it is closed.
+  if (top) return;
+
+  const k = key.length === 1 ? key.toLowerCase() : key;
+  switch (k) {
+    case 'm':
+      ev.preventDefault();
+      toggleSound(true);
+      break;
+    case 'j':
+      if (!me) { ev.preventDefault(); showJoinOverlay(); }
+      break;
+    case 't':
+      if (!teacherToken) { ev.preventDefault(); openTeacherModal(); }
+      break;
+    case 'l': {
+      const live = (state && state.live) || healthLive || {};
+      if (live && live.sha) {
+        ev.preventDefault();
+        const url = live.url || `/live/?v=${encodeURIComponent(live.sha)}`;
+        window.open(url, '_blank', 'noopener');
+      }
+      break;
+    }
+    case 'r':
+      ev.preventDefault();
+      manualRefresh();
+      break;
+    default:
+      break;
   }
 }
 
@@ -2061,12 +2417,8 @@ function wireEvents() {
     toast('🎓 Teacher deck locked', 'info');
   });
 
-  dom.soundBtn.addEventListener('click', () => {
-    soundOn = !soundOn;
-    try { localStorage.setItem(LS.sound, soundOn ? '1' : '0'); } catch { /* ignore */ }
-    renderSoundBtn();
-    if (soundOn) { ensureAudio(); blip('good'); }
-  });
+  dom.soundBtn.addEventListener('click', () => toggleSound(false));
+  if (dom.shortcutsBtn) dom.shortcutsBtn.addEventListener('click', () => openKeysModal());
 
   // Goal decompose
   dom.goalInput.addEventListener('input', () => {
@@ -2191,15 +2543,9 @@ function wireEvents() {
     }, '🧑‍⚖️ Reviewing…');
   });
   dom.actRollback.addEventListener('click', () => {
-    runAction(dom.actRollback, async () => {
-      const target = rollbackTarget();
-      if (!target) throw new Error('No earlier deploy to roll back to');
-      if (!confirm(`Roll the live preview back to ${String(target.sha).slice(0, 7)} ("${target.title}")?`)) return;
-      const res = await api('/api/teacher/rollback', { method: 'POST', body: { sha: target.sha }, student: false });
-      if (res && res.ok === false) throw new Error(res.error || 'Rollback failed');
-      toast(`↩ Rolled back to ${String(target.sha).slice(0, 7)}`, 'info');
-      refreshState().catch(() => {});
-    });
+    const target = rollbackTarget();
+    if (!target) { toast('No earlier deploy to roll back to', 'warn'); return; }
+    rollbackToDeploy(target.sha, target.title, dom.actRollback);
   });
   dom.actReset.addEventListener('click', () => {
     if (!confirm('Reset the session?\n\nThis clears all tasks, activity and points. Students stay joined.')) return;
@@ -2239,6 +2585,7 @@ function wireEvents() {
       closeModal(top.id);
     }
   });
+  document.addEventListener('keydown', handleShortcutKey);
 
   window.addEventListener('online', () => {
     refreshState().catch(() => {});
@@ -2292,6 +2639,7 @@ async function boot() {
   decideOverlay();
   renderIdentity();
   connectWS();
+  loadDeployHistory();
   setInterval(tick, 250);
 }
 

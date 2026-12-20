@@ -130,8 +130,11 @@ test('join → teacher login → goal → sprint start → claim → push → ga
   for (const allowed of task.allowedFiles) {
     assert.ok(taskMdText.includes(allowed), `TASK.md must list allowed file glob ${allowed}`);
   }
+  assert.match(taskMdText, /## Never edit/, 'TASK.md must list the protected paths');
+  assert.match(taskMdText, /src\/main\.js/, 'TASK.md must warn about src/main.js');
+  assert.match(taskMdText, /scope check/i, 'TASK.md must explain the scope rule');
 
-  // ── 7. CLI status / whoami / brief ──────────────────────────────────────────
+  // ── 7. CLI status / whoami / brief / tasks ──────────────────────────────────
   const whoami = runNode(cloneDir, ['vibe.mjs', 'whoami', '--json']);
   assert.equal(whoami.ok, true, `whoami --json failed:\n${whoami.output}`);
   const who = JSON.parse(whoami.stdout);
@@ -146,10 +149,31 @@ test('join → teacher login → goal → sprint start → claim → push → ga
   assert.equal(st.task.status, 'claimed');
   assert.equal(st.verdict, null);
   assert.equal(st.phase, 'sprint');
+  assert.deepEqual(st.failedChecks, [], 'a claimed task has no failed checks');
+  assert.deepEqual(st.hints, [], 'a claimed task has no failure hints');
 
   const brief = runNode(cloneDir, ['vibe.mjs', 'brief']);
   assert.equal(brief.ok, true);
   assert.ok(brief.stdout.includes(task.title));
+
+  // `vibe.mjs tasks` lists the claimable backlog plus my own task; --all shows the whole board.
+  const tasksJson = runNode(cloneDir, ['vibe.mjs', 'tasks', '--json']);
+  assert.equal(tasksJson.ok, true, `tasks --json failed:\n${tasksJson.output}`);
+  const board = JSON.parse(tasksJson.stdout);
+  assert.equal(board.phase, 'sprint');
+  assert.equal(board.total, tasks.length, 'tasks --json total must match the board');
+  const mineRow = board.tasks.find((t) => t.id === task.id);
+  assert.ok(mineRow, 'tasks --json must include my claimed task');
+  assert.equal(mineRow.mine, true);
+  assert.equal(mineRow.status, 'claimed');
+  for (const t of board.tasks) assert.ok(t.status === 'backlog' || t.id === task.id, `default task list must only show backlog + my task (got #${t.id} ${t.status})`);
+  const allBoard = JSON.parse(runNode(cloneDir, ['vibe.mjs', 'tasks', '--all', '--json']).stdout);
+  assert.equal(allBoard.count, tasks.length);
+  assert.equal(allBoard.tasks.length, tasks.length);
+  const tasksHuman = runNode(cloneDir, ['vibe.mjs', 'tasks']);
+  assert.equal(tasksHuman.ok, true, `vibe.mjs tasks failed:\n${tasksHuman.output}`);
+  assert.ok(tasksHuman.stdout.includes(`#${task.id}`), 'tasks output must list my task id');
+  assert.match(tasksHuman.stdout, /yours/);
 
   // ── 8. Scope pre-check: an out-of-scope file fails `submit --dry-run` ───────
   const strayRel = 'src/not-allowed-e2e.js';
@@ -158,6 +182,19 @@ test('join → teacher login → goal → sprint start → claim → push → ga
   assert.equal(badDry.ok, false, 'dry-run must fail when a changed file is outside allowedFiles');
   assert.match(badDry.output, /scope check failed/i);
   assert.ok(badDry.output.includes(strayRel), 'scope failure must name the offending file');
+  assert.match(badDry.output, /hint:/i, 'scope failure must print a hint');
+
+  // Same failure with --json: structured error payload, exit code 1, nothing pushed.
+  const badDryJson = runNode(cloneDir, ['vibe.mjs', 'submit', '--dry-run', '--json']);
+  assert.equal(badDryJson.ok, false, 'submit --dry-run --json must exit non-zero when scope fails');
+  const badPayload = JSON.parse(badDryJson.stdout);
+  assert.equal(badPayload.ok, false);
+  assert.equal(badPayload.dryRun, true);
+  assert.equal(badPayload.scope.ok, false);
+  assert.ok(badPayload.scope.violations.some((v) => v.file === strayRel), 'scope violations must name the offending file');
+  assert.ok(badPayload.hints.some((h) => h.check === 'scope'), 'failed scope must carry a scope hint');
+  assert.equal(badPayload.pushed, null);
+  assert.equal(badPayload.committed, null);
   fs.rmSync(path.join(cloneDir, strayRel), { force: true });
 
   // ── 9. Implement the feature inside allowedFiles ────────────────────────────
@@ -224,6 +261,27 @@ test('join → teacher login → goal → sprint start → claim → push → ga
   assert.match(dry.stdout, /dry run passed/i);
   // Nothing was committed or pushed by the dry run.
   assert.equal(git(cloneDir, ['status', '--porcelain']).stdout.includes(featureRel), true, 'files remain uncommitted after dry run');
+
+  // `submit --dry-run --json` returns the same checks as one parseable object.
+  const dryJson = runNode(cloneDir, ['vibe.mjs', 'submit', '--dry-run', '--json']);
+  assert.equal(dryJson.ok, true, `submit --dry-run --json failed:\n${dryJson.output}`);
+  const dryPayload = JSON.parse(dryJson.stdout);
+  assert.equal(dryPayload.ok, true);
+  assert.equal(dryPayload.dryRun, true);
+  assert.equal(dryPayload.branch, branch);
+  assert.equal(dryPayload.taskId, task.id);
+  assert.equal(dryPayload.scope.ok, true);
+  assert.equal(dryPayload.scope.skipped, false);
+  assert.equal(dryPayload.scope.changed, 2, 'feature + test file changed');
+  assert.deepEqual(dryPayload.scope.allowed, task.allowedFiles);
+  assert.deepEqual(dryPayload.scope.violations, []);
+  assert.equal(dryPayload.build.ok, true);
+  assert.equal(dryPayload.tests.ok, true);
+  assert.equal(dryPayload.committed, null, 'dry run must not commit');
+  assert.equal(dryPayload.pushed, null, 'dry run must not push');
+  assert.equal(dryPayload.error, null);
+  assert.deepEqual(dryPayload.hints, []);
+  assert.equal(git(cloneDir, ['status', '--porcelain']).stdout.includes(featureRel), true, 'files remain uncommitted after json dry run');
 
   // ── 11. Submit: local checks → commit → push → gate ─────────────────────────
   const submit = runNode(cloneDir, ['vibe.mjs', 'submit', '-m', 'feat: e2e widget']);
@@ -315,6 +373,27 @@ test('join → teacher login → goal → sprint start → claim → push → ga
   assert.equal(stAfter.task.status, 'merged');
   assert.equal(stAfter.verdict, 'approved');
   assert.equal(stAfter.student.completed, 1);
+  assert.deepEqual(stAfter.failedChecks, []);
+  assert.deepEqual(stAfter.hints, []);
+
+  // `vibe.mjs history` shows my latest gate result per task (approved, with the passing checks).
+  const histJson = runNode(cloneDir, ['vibe.mjs', 'history', '--json']);
+  assert.equal(histJson.ok, true, `history --json failed:\n${histJson.output}`);
+  const hp = JSON.parse(histJson.stdout);
+  assert.equal(hp.student.id, student.id);
+  const histRow = hp.submissions.find((s) => s.taskId === task.id);
+  assert.ok(histRow, 'history must include my merged submission');
+  assert.equal(histRow.verdict, 'approved');
+  assert.equal(histRow.attempt, 1);
+  assert.equal(histRow.sha, headSha);
+  assert.deepEqual(histRow.failed, []);
+  assert.deepEqual(histRow.hints, []);
+  assert.ok(histRow.checks.some((c) => c.name === 'tests' && c.ok === true), 'history must list the passing gate checks');
+  assert.ok(Array.isArray(hp.events), 'history --json must include an events array');
+  const histHuman = runNode(cloneDir, ['vibe.mjs', 'history']);
+  assert.equal(histHuman.ok, true, `vibe.mjs history failed:\n${histHuman.output}`);
+  assert.ok(histHuman.stdout.includes(`#${task.id}`), 'history output must name my task');
+  assert.match(histHuman.stdout, /approved/i);
 
   // ── 14. CLI release: claim another task, then give it back ──────────────────
   if (tasks.length > 1) {
@@ -323,9 +402,12 @@ test('join → teacher login → goal → sprint start → claim → push → ga
     assert.equal(start2.ok, true, `second vibe.mjs start failed:\n${start2.output}`);
     assert.equal(git(cloneDir, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout, second.branch);
 
-    const rel = runNode(cloneDir, ['vibe.mjs', 'release']);
-    assert.equal(rel.ok, true, `vibe.mjs release failed:\n${rel.output}`);
-    assert.match(rel.stdout, /back in the backlog/i);
+    const rel = runNode(cloneDir, ['vibe.mjs', 'release', '--json']);
+    assert.equal(rel.ok, true, `vibe.mjs release --json failed:\n${rel.output}`);
+    const relPayload = JSON.parse(rel.stdout);
+    assert.equal(relPayload.ok, true);
+    assert.equal(relPayload.taskId, second.id);
+    assert.equal(relPayload.status, 'backlog');
 
     const after = await api(server, 'GET', '/api/state');
     const t2 = after.data.tasks.find((t) => t.id === second.id);
@@ -407,11 +489,40 @@ test('rejected submission reports failed checks via vibe.mjs status (gate sanity
   assert.equal(status.ok, true, `vibe.mjs status failed:\n${status.output}`);
   assert.match(status.stdout, /REJECTED|rejected/);
   assert.match(status.stdout, /reason:/);
+  assert.match(status.stdout, /What to do next/, 'rejected status must print actionable hints');
+  assert.match(status.stdout, /node --test test\/|node scripts\/build\.mjs/, 'hint must say how to re-run the failing check locally');
+
+  const statusRejectedJson = runNode(dir, ['vibe.mjs', 'status', '--json']);
+  assert.equal(statusRejectedJson.ok, true, `status --json failed:\n${statusRejectedJson.output}`);
+  const sr = JSON.parse(statusRejectedJson.stdout);
+  assert.equal(sr.verdict, 'rejected');
+  assert.ok(sr.failedChecks.length >= 1, 'status --json must name the failed checks');
+  assert.ok(sr.hints.length >= 1, 'status --json must include a hint per failed check');
+  assert.deepEqual(sr.hints.map((h) => h.check), sr.failedChecks, 'one hint per failed check, same order');
+  const failedCheckName = sr.failedChecks[0];
+  assert.ok(failedCheckName === 'tests' || failedCheckName === 'build', `expected tests/build in failedChecks, got ${sr.failedChecks.join(', ')}`);
+  assert.match(sr.hints[0].hint, /node --test test\/|node scripts\/build\.mjs/);
+
+  // `vibe.mjs history` shows the rejected attempt with its failed check + hint.
+  const hist = runNode(dir, ['vibe.mjs', 'history', '--json']);
+  assert.equal(hist.ok, true, `history --json failed:\n${hist.output}`);
+  const h = JSON.parse(hist.stdout);
+  const hRow = h.submissions.find((s) => s.taskId === other.id);
+  assert.ok(hRow, 'history must include the rejected submission');
+  assert.equal(hRow.verdict, 'rejected');
+  assert.ok(hRow.reason, 'history row must carry the rejection reason');
+  assert.deepEqual(hRow.failed, sr.failedChecks, 'history failed checks must match status --json');
+  assert.equal(hRow.hints[0].check, failedCheckName);
+  const histHuman = runNode(dir, ['vibe.mjs', 'history']);
+  assert.equal(histHuman.ok, true, `vibe.mjs history failed:\n${histHuman.output}`);
+  assert.match(histHuman.stdout, /rejected/i);
+  assert.match(histHuman.stdout, /tests|build/, 'history output must name the failed check');
 
   // The rejected task stays claimed by the student and can be released again.
   assert.equal(rejected.claimedBy, student.id);
   const rel = runNode(dir, ['vibe.mjs', 'release', '--task', String(other.id)]);
   assert.equal(rel.ok, true, `release after rejection failed:\n${rel.output}`);
+  assert.match(rel.stdout, /back in the backlog/i);
   const snap = await api(server, 'GET', '/api/state');
   assert.equal(snap.data.tasks.find((x) => x.id === other.id).status, 'backlog');
 });

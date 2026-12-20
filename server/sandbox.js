@@ -3,8 +3,10 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { CONFIG, toGitPath } from './config.js';
+import { registerChild, unregisterChild, killChild } from './gate/proc-registry.js';
 
 const MAX_STREAM = 200000; // keep at most the last ~200KB of each stream
+const DIFF_CAPTURE_CHARS = 40000; // hard cap on git diff output the gate will even read
 
 /** Persistent queue worktree path: <dataDir>/work/queue */
 export function getQueueDir() {
@@ -16,13 +18,24 @@ export function getQueueDir() {
  * Never rejects; resolves { ok, code, stdout, stderr, ms } (+ timedOut/error when relevant).
  */
 export function runCmd(cmd, args = [], opts = {}) {
-  const { cwd, timeoutMs = 60000, env } = opts;
+  const {
+    cwd,
+    timeoutMs = 60000,
+    env,
+    // Stream capture options: `keepStdout: 'head'` retains the first maxStream chars
+    // (diffs must keep their beginning); 'tail' (default) keeps the last maxStream chars
+    // (build/test logs fail at the end). `killOnLimit` stops the child once stdout is full.
+    maxStream = MAX_STREAM,
+    keepStdout = 'tail',
+    killOnLimit = false,
+  } = opts;
   return new Promise((resolve) => {
     const t0 = Date.now();
     let stdout = '';
     let stderr = '';
     let done = false;
     let timedOut = false;
+    let truncated = false;
     let timer = null;
     let child = null;
 
@@ -30,12 +43,14 @@ export function runCmd(cmd, args = [], opts = {}) {
       if (done) return;
       done = true;
       if (timer) clearTimeout(timer);
+      if (child) unregisterChild(child);
       resolve({
         ok: code === 0 && !timedOut && !extra.error,
         code: typeof code === 'number' ? code : -1,
         stdout,
         stderr,
         ms: Date.now() - t0,
+        ...(truncated ? { truncated: true } : {}),
         ...extra,
       });
     };
@@ -51,26 +66,36 @@ export function runCmd(cmd, args = [], opts = {}) {
       resolve({ ok: false, code: -1, stdout: '', stderr: String(e?.message || e), ms: Date.now() - t0, error: true });
       return;
     }
+    registerChild(child, { label: `runCmd:${cmd}` });
 
     timer = setTimeout(() => {
       if (done) return;
       timedOut = true;
-      try { child.kill('SIGKILL'); } catch { /* ignore */ }
-      if (process.platform === 'win32' && child.pid) {
-        try {
-          spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-        } catch { /* ignore */ }
-      }
+      killChild(child);
       finish(-1, { timedOut: true, stderr: stderr + `\n[timeout after ${timeoutMs}ms]` });
     }, timeoutMs);
 
     child.stdout?.on('data', (d) => {
+      if (done) return;
+      if (keepStdout === 'head' && truncated) return; // first part already full
       stdout += d.toString();
-      if (stdout.length > MAX_STREAM) stdout = stdout.slice(-MAX_STREAM);
+      if (stdout.length <= maxStream) return;
+      truncated = true;
+      if (keepStdout === 'head') {
+        stdout = stdout.slice(0, maxStream);
+        if (killOnLimit) {
+          killChild(child);
+          finish(-1, { truncated: true });
+          return;
+        }
+      } else {
+        stdout = stdout.slice(-maxStream);
+      }
     });
     child.stderr?.on('data', (d) => {
+      if (done) return;
       stderr += d.toString();
-      if (stderr.length > MAX_STREAM) stderr = stderr.slice(-MAX_STREAM);
+      if (stderr.length > maxStream) stderr = stderr.slice(-maxStream);
     });
     child.on('error', (e) => {
       finish(-1, { error: true, stderr: stderr + String(e?.message || e) });
@@ -219,7 +244,11 @@ export async function diffFiles(dir, baseSha = 'origin/main', sha = 'FETCH_HEAD'
   const [ns, numstat, d] = await Promise.all([
     runCmd('git', ['-c', 'core.quotepath=false', 'diff', '--no-renames', '--name-status', '-z', range], gitOpts),
     runCmd('git', ['-c', 'core.quotepath=false', 'diff', '--no-renames', '--numstat', '-z', range], gitOpts),
-    runCmd('git', ['-c', 'core.quotepath=false', 'diff', '--no-renames', '-U3', range], gitOpts),
+    runCmd(
+      'git',
+      ['-c', 'core.quotepath=false', 'diff', '--no-renames', '--no-color', '--no-ext-diff', '--no-textconv', '-U3', range],
+      { ...gitOpts, maxStream: DIFF_CAPTURE_CHARS, keepStdout: 'head', killOnLimit: true },
+    ),
   ]);
 
   const counts = new Map();
@@ -248,8 +277,10 @@ export async function diffFiles(dir, baseSha = 'origin/main', sha = 'FETCH_HEAD'
     }
   }
 
-  let diff = d.ok ? d.stdout : '';
-  if (diff.length > 20000) diff = diff.slice(0, 20000) + '\n… [diff truncated]';
+  // Keep the *beginning* of the patch (the cap in runCmd stops git once 40k chars were
+  // produced); previously runCmd kept the tail and the head could be lost before slicing.
+  let diff = (d.ok || d.truncated) && d.stdout ? d.stdout : '';
+  if (d.truncated || diff.length > 20000) diff = diff.slice(0, 20000) + '\n… [diff truncated]';
 
   return { files, diff };
 }

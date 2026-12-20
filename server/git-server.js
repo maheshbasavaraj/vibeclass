@@ -9,6 +9,7 @@ import { CONFIG, toGitPath } from './config.js';
 import { findStudentByToken, getTeacherToken, basicAuth } from './auth.js';
 import { getState } from './state.js';
 import { logEvent } from './logger.js';
+import { registerChild, unregisterChild, killChild } from './gate/proc-registry.js';
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024; // 32 MB push/request buffer cap
 const BACKEND_TIMEOUT_MS = 120000;
@@ -35,15 +36,12 @@ function gitExec(args, { cwd = CONFIG.rootDir, timeoutMs = 60000, env = {} } = {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      unregisterChild(child);
       resolve(r);
     };
+    registerChild(child, { label: `git:${args[0] || ''}` });
     const timer = setTimeout(() => {
-      try { child.kill('SIGKILL'); } catch {}
-      if (process.platform === 'win32' && child.pid) {
-        try {
-          spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-        } catch {}
-      }
+      killChild(child);
       finish({ ok: false, code: -2, stdout, stderr: `${stderr}\n[timeout after ${timeoutMs}ms]` });
     }, timeoutMs);
     child.stdout.on('data', (d) => { if (stdout.length < 200000) stdout += d.toString('utf8'); });
@@ -474,21 +472,20 @@ export async function handleGit(req, res) {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    registerChild(child, { label: 'git-http-backend' });
 
     const chunks = [];
     let outBytes = 0;
     let stderr = '';
     const timer = setTimeout(() => {
-      try { child.kill('SIGKILL'); } catch {}
-      if (process.platform === 'win32' && child.pid) {
-        try { spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }); } catch {}
-      }
+      killChild(child);
       respond(504, { 'Content-Type': 'text/plain; charset=utf-8' }, Buffer.from('git backend timed out\n'));
     }, BACKEND_TIMEOUT_MS);
     if (timer.unref) timer.unref();
 
     child.on('error', (err) => {
       clearTimeout(timer);
+      unregisterChild(child);
       logEvent('error', 'git_backend_error', { error: String(err?.message || err) });
       respond(500, { 'Content-Type': 'text/plain; charset=utf-8' }, Buffer.from('git backend failed to start\n'));
     });
@@ -504,6 +501,7 @@ export async function handleGit(req, res) {
     child.stdin.on('error', () => { /* child closed stdin early (e.g. 403 before reading) — ignore EPIPE */ });
     child.on('close', (code) => {
       clearTimeout(timer);
+      unregisterChild(child);
       try {
         const out = Buffer.concat(chunks);
         const parsed = parseCgiOutput(out);

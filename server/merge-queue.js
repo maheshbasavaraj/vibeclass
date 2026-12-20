@@ -26,6 +26,75 @@ import { logEvent } from './logger.js';
 // updates to `main` only when this flag is present (HTTP pushes never carry it).
 const GATE_PUSH_ENV = { VC_GATE_PUSH: '1' };
 
+// Absolute wall-clock budget for one gate run. Every step timeout is additionally clamped
+// to the remaining budget, so a gate job can never hang past this deadline.
+const GATE_DEADLINE_MS = (() => {
+  const n = Number(process.env.VC_GATE_DEADLINE_MS);
+  return Number.isFinite(n) && n >= 1000 ? n : 150000;
+})();
+// Unexpected gate errors (not normal rejections) are retried with exponential backoff;
+// after the last attempt the submission is rejected so the task is never left stuck.
+const JOB_MAX_ATTEMPTS = (() => {
+  const n = Number(process.env.VC_GATE_MAX_ATTEMPTS);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 3;
+})();
+const JOB_RETRY_BASE_MS = (() => {
+  const n = Number(process.env.VC_GATE_RETRY_BASE_MS);
+  return Number.isFinite(n) && n >= 0 ? n : 300;
+})();
+
+/** Exponential backoff (ms) before retry `attempt` (1-based), capped at 10s. */
+export function gateRetryDelayMs(attempt, baseMs = JOB_RETRY_BASE_MS) {
+  const base = Number.isFinite(Number(baseMs)) ? Math.max(0, Number(baseMs)) : 300;
+  return Math.min(10000, base * 2 ** Math.max(0, (Number(attempt) || 1) - 1));
+}
+
+/**
+ * Run one gate job attempt with exponential backoff retries.
+ * Used by the pump so an unexpected (non-rejection) error is retried instead of
+ * silently dropping the job; after the final attempt the error is returned so the
+ * caller can reject the submission and never leave a task stuck in 'gating'.
+ */
+export async function runGateJobWithRetry(fn, opts = {}) {
+  const max = Math.max(1, Math.floor(Number(opts.maxAttempts) || JOB_MAX_ATTEMPTS));
+  const baseMs = Number.isFinite(Number(opts.baseMs)) ? Math.max(0, Number(opts.baseMs)) : JOB_RETRY_BASE_MS;
+  const sleepFn = typeof opts.sleepFn === 'function' ? opts.sleepFn : sleep;
+  let lastErr = null;
+  for (let attempt = 1; attempt <= max; attempt++) {
+    try { opts.onAttempt?.(attempt, max); } catch { /* ignore */ }
+    try {
+      await fn(attempt);
+      return { ok: true, attempts: attempt, error: null };
+    } catch (e) {
+      lastErr = e;
+      try { opts.onError?.(e, attempt, max); } catch { /* ignore */ }
+      if (attempt < max) {
+        const delay = gateRetryDelayMs(attempt, baseMs);
+        try { opts.onRetry?.(attempt, max, delay, e); } catch { /* ignore */ }
+        await sleepFn(delay);
+      }
+    }
+  }
+  return { ok: false, attempts: max, error: lastErr };
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Number(ms) || 0)));
+
+// Set while a gate job is running (queue is serial) so git() can clamp timeouts to the
+// job's remaining deadline and rejectSubmission can record the total gate duration.
+let activeDeadlineAt = 0;
+let activeGateT0 = 0;
+
+/** Collapse output/reason to one clean line (strips ANSI, newlines, tabs). */
+export function oneLine(s, cap = 240) {
+  const t = String(s == null ? '' : s)
+    .replace(/\u001b\[[0-9;]*[A-Za-z]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const lim = Math.max(20, Number(cap) || 240);
+  return t.length > lim ? `${t.slice(0, lim - 1)}…` : t;
+}
+
 const MAX_FILES = 25;
 const MAX_BYTES = 300 * 1024;
 const FORBIDDEN_EXACT = new Set(['AGENTS.md', 'vibe.mjs', 'package.json', 'package-lock.json', 'index.html', 'src/main.js']);
@@ -171,6 +240,40 @@ async function failInterruptedJob(sub) {
   }
 }
 
+/** Final failure of an unexpected gate-job error: reject the submission so the task is not stuck. */
+async function failErroredJob(sub, attempts, err) {
+  const detail = oneLine(String(err?.message || err), 200);
+  const reason = oneLine(`gate error after ${attempts} attempt(s): ${detail}`, 260);
+  try {
+    await mutate((state) => {
+      const t = (state.tasks || []).find(
+        (x) => x && x.submission && x.submission.sha === sub.sha && x.submission.branch === sub.branch,
+      );
+      if (!t) return;
+      if (!['submitted', 'gating'].includes(t.status)) return;
+      if (t.submission && t.submission.verdict) return;
+      t.submission.verdict = 'rejected';
+      t.submission.reason = reason;
+      t.submission.failedCheck = 'gate';
+      t.submission.checks = Array.isArray(t.submission.checks) ? t.submission.checks : [];
+      t.submission.checks.push({ name: 'gate', ok: false, ms: 0, detail });
+      if (!transitionTask(t, 'rejected', { event: 'rejected', text: reason }).ok) {
+        t.status = 'rejected';
+        addHistory(t, { event: 'rejected', text: reason });
+      }
+      addActivity(state, {
+        type: 'reject',
+        text: `"${t.title}" rejected — ${reason}`,
+        taskId: t.id,
+        level: 'warn',
+      });
+    });
+  } catch (e) {
+    try { logEvent('warn', 'gate_job_fail_state', { error: String(e?.message || e).slice(0, 200) }); } catch {}
+  }
+  try { broadcastState(); } catch {}
+}
+
 export async function initMergeQueue() {
   jobs = [];
   queuedKeys.clear();
@@ -188,7 +291,13 @@ export async function initMergeQueue() {
       continue;
     }
     queuedKeys.add(key);
-    jobs.push({ key, submission: j.submission, status: 'pending', enqueuedAt: Number(j.enqueuedAt) || Date.now() });
+    jobs.push({
+      key,
+      submission: j.submission,
+      status: 'pending',
+      attempts: 0,
+      enqueuedAt: Number(j.enqueuedAt) || Date.now(),
+    });
   }
   persistQueue();
   if (jobs.length) {
@@ -202,7 +311,15 @@ export function getQueueWorktree() {
 }
 
 export function getQueueJobs() {
-  return jobs.map((j) => ({ key: j.key, status: j.status, enqueuedAt: j.enqueuedAt, sha: j.submission?.sha, branch: j.submission?.branch }));
+  return jobs.map((j) => ({
+    key: j.key,
+    status: j.status,
+    attempts: j.attempts || 0,
+    enqueuedAt: j.enqueuedAt,
+    lastAttemptAt: j.lastAttemptAt || null,
+    sha: j.submission?.sha,
+    branch: j.submission?.branch,
+  }));
 }
 
 function dedupeKey(submission) {
@@ -242,7 +359,7 @@ export function enqueue(submission) {
     }
   }
   queuedKeys.add(key);
-  jobs.push({ key, submission: { ...submission }, status: 'pending', enqueuedAt: Date.now() });
+  jobs.push({ key, submission: { ...submission }, status: 'pending', attempts: 0, enqueuedAt: Date.now() });
   persistQueue();
   kick();
   return true;
@@ -255,24 +372,57 @@ export function queueDepth() {
 async function pump() {
   while (jobs.length) {
     const job = jobs[0];
-    job.status = 'running';
-    persistQueue();
     try {
-      await processSubmission(job.submission);
-    } catch (e) {
-      // processSubmission never throws ideally, but never let the pump die.
-      try { logEvent('error', 'gate_unexpected', { error: String(e?.message || e).slice(0, 300) }); } catch {}
+      // Unexpected gate errors are retried with exponential backoff (never silently drop
+      // the job); after the last attempt the submission is rejected with the error.
+      const res = await runGateJobWithRetry(() => processSubmission(job.submission), {
+        maxAttempts: JOB_MAX_ATTEMPTS,
+        baseMs: JOB_RETRY_BASE_MS,
+        onAttempt: (attempt) => {
+          job.attempts = attempt;
+          job.status = 'running';
+          job.lastAttemptAt = Date.now();
+          persistQueue();
+        },
+        onError: (e, attempt, max) => {
+          try {
+            logEvent('warn', 'gate_job_error', {
+              sha: job.submission?.sha,
+              attempt,
+              max,
+              error: oneLine(String(e?.message || e), 240),
+            });
+          } catch { /* ignore */ }
+        },
+        onRetry: (attempt, max) => {
+          try {
+            toast(`Gate hiccup — retrying ${shortSha(job.submission?.sha)} (${attempt}/${max})`, 'warn');
+          } catch { /* ignore */ }
+        },
+      });
+      if (!res.ok) {
+        try {
+          logEvent('error', 'gate_job_failed', {
+            sha: job.submission?.sha,
+            attempts: res.attempts,
+            error: oneLine(String(res.error?.message || res.error), 240),
+          });
+        } catch { /* ignore */ }
+        await failErroredJob(job.submission, res.attempts, res.error);
+      }
     } finally {
+      activeDeadlineAt = 0;
+      activeGateT0 = 0;
       recentlyDone.set(dedupeKey(job.submission), Date.now());
       pruneRecentlyDone();
       jobs.shift();
       queuedKeys.delete(job.key);
       persistQueue();
-      await cleanupWorktree();
-      noteGateJob();
-      // Periodic git gc on the bare repo (fire and forget; never blocks the gate).
-      maybeRunGc().catch(() => {});
     }
+    await cleanupWorktree();
+    noteGateJob();
+    // Periodic git gc on the bare repo (fire and forget; never blocks the gate).
+    maybeRunGc().catch(() => {});
   }
 }
 
@@ -328,7 +478,15 @@ function shortSha(s) {
 }
 
 async function git(dir, args, timeoutMs = GATE_STEP_TIMEOUT_MS, env) {
-  return runCmd('git', args, { cwd: dir, timeoutMs, env });
+  let t = timeoutMs;
+  if (activeDeadlineAt > 0) {
+    const left = activeDeadlineAt - Date.now();
+    if (left <= 0) {
+      return { ok: false, code: -1, stdout: '', stderr: '[gate deadline exceeded]', ms: 0, timedOut: true };
+    }
+    t = Math.max(1000, Math.min(timeoutMs, left));
+  }
+  return runCmd('git', args, { cwd: dir, timeoutMs: t, env });
 }
 
 function outOf(r, cap = 300) {
@@ -359,27 +517,39 @@ async function rejectSubmission(sub, checks, reason, extra = {}) {
   const st = getState();
   const curTask = findTask(st, sub.taskId);
   const studentName = findStudent(st, sub.studentId)?.name || extra.studentName || 'Student';
+  const checkList = Array.isArray(checks) ? checks : [];
+  const failedCheck = checkList.find((c) => c && c.ok === false);
+  const checkName = extra.checkName || failedCheck?.name || 'gate';
+  // One-line reason that always names the failing check (e.g. "tests failed: …").
+  let cleanReason = oneLine(reason, 260);
+  if (!cleanReason) cleanReason = `${checkName} failed`;
+  if (checkName !== 'gate' && !cleanReason.toLowerCase().includes(String(checkName).toLowerCase())) {
+    cleanReason = oneLine(`${checkName} failed: ${cleanReason}`, 260);
+  }
+  const gateMs = activeGateT0 > 0 ? Math.max(0, Date.now() - activeGateT0) : 0;
 
   await mutate((state) => {
     const t = findTask(state, sub.taskId);
     if (!t || !t.submission || t.submission.sha !== sub.sha) return;
     if (t.claimedBy !== sub.studentId) return;
-    markRejected(t, reason);
+    markRejected(t, cleanReason);
     t.submission.verdict = 'rejected';
-    t.submission.reason = reason;
-    t.submission.checks = checks;
+    t.submission.reason = cleanReason;
+    t.submission.failedCheck = checkName;
+    t.submission.checks = checkList;
+    if (gateMs) t.submission.gateMs = gateMs;
     if (extra.review) t.submission.review = extra.review;
     const name = findStudent(state, sub.studentId)?.name || studentName;
     addActivity(state, {
       type: 'reject',
-      text: `${name}'s "${t.title}" rejected — ${reason.slice(0, 140)}`,
+      text: `${name}'s "${t.title}" rejected — ${cleanReason.slice(0, 140)}`,
       student: name,
       taskId: t.id,
       level: 'warn',
     });
   });
 
-  try { toast(`Rejected — fix & push again: ${reason.slice(0, 160)}`, 'warn', { taskId: sub.taskId, student: studentName, sha: sub.sha }); } catch { /* ignore */ }
+  try { toast(`Rejected — fix & push again: ${cleanReason.slice(0, 160)}`, 'warn', { taskId: sub.taskId, student: studentName, sha: sub.sha }); } catch { /* ignore */ }
   try { broadcastState(); } catch { /* ignore */ }
   void curTask;
 }
@@ -387,15 +557,30 @@ async function rejectSubmission(sub, checks, reason, extra = {}) {
 // ---------- main processor ----------
 async function processSubmission(sub) {
   const checks = [];
-  const timed = async (name, fn) => {
+  const gateT0 = Date.now();
+  const deadlineAt = gateT0 + GATE_DEADLINE_MS;
+  activeDeadlineAt = deadlineAt;
+  activeGateT0 = gateT0;
+  let currentStep = 'init';
+  const remainingMs = (cap) => Math.max(1000, Math.min(cap, deadlineAt - Date.now()));
+  const deadlineHit = () => Date.now() > deadlineAt;
+  const timed = async (name, fn, { deadline = true } = {}) => {
+    currentStep = name;
     const t0 = Date.now();
     let r;
     try {
+      if (deadline && deadlineHit()) {
+        throw new Error(`gate deadline exceeded (${GATE_DEADLINE_MS}ms) at step ${name}`);
+      }
       r = await fn();
+      if (deadline && r?.ok && deadlineHit()) {
+        // A step that finished past the budget cannot be trusted to continue the merge.
+        r = { ok: false, detail: `gate deadline exceeded (${GATE_DEADLINE_MS}ms) during step ${name}` };
+      }
     } catch (e) {
-      r = { ok: false, detail: String(e?.message || e).slice(0, 400) };
+      r = { ok: false, detail: oneLine(String(e?.message || e), 400) };
     }
-    const entry = { name, ok: !!r?.ok, ms: Date.now() - t0, detail: String(r?.detail || '').slice(0, 400) };
+    const entry = { name, ok: !!r?.ok, ms: Date.now() - t0, detail: oneLine(String(r?.detail || ''), 400) };
     checks.push(entry);
     return { ...r, ok: !!r?.ok };
   };
@@ -539,7 +724,7 @@ async function processSubmission(sub) {
   });
 
   if (!scope.ok) {
-    await rejectSubmission(sub, checks, `scope check failed: ${scope.detail}`, { studentName });
+    await rejectSubmission(sub, checks, `scope check failed: ${oneLine(scope.detail, 240)}`, { studentName });
     return;
   }
 
@@ -582,7 +767,7 @@ async function processSubmission(sub) {
   });
 
   if (!mergeStep.ok) {
-    await rejectSubmission(sub, checks, mergeStep.detail, { studentName });
+    await rejectSubmission(sub, checks, mergeStep.detail, { studentName, checkName: 'merge' });
     return;
   }
 
@@ -592,35 +777,39 @@ async function processSubmission(sub) {
     return { ok: r.ok, detail: r.ok ? `checked ${files.filter((f) => /\.(js|mjs)$/i.test(f)).length} js file(s)` : r.out.slice(0, 300) };
   });
   if (!syntax.ok) {
-    await rejectSubmission(sub, checks, `syntax check failed: ${syntax.detail}`, { studentName });
+    await rejectSubmission(sub, checks, `syntax check failed: ${oneLine(syntax.detail, 240)}`, { studentName });
     return;
   }
 
-  // ---- Step 4b: build (30s timeout) ----
+  // ---- Step 4b: build (30s timeout, clamped to the gate deadline) ----
   let buildOut = '';
+  let buildTimeoutMs = GATE_STEP_TIMEOUT_MS;
   const build = await timed('build', async () => {
-    const r = await runBuild(worktreeDir, GATE_STEP_TIMEOUT_MS);
+    buildTimeoutMs = remainingMs(GATE_STEP_TIMEOUT_MS);
+    const r = await runBuild(worktreeDir, buildTimeoutMs);
     buildOut = r.out || '';
-    const suffix = r.timedOut ? ' (timed out after 30s)' : '';
+    const suffix = r.timedOut ? ` (timed out after ${Math.round(buildTimeoutMs / 1000)}s)` : '';
     return { ok: r.ok, detail: r.ok ? 'build ok' : `build failed${suffix}: ${(r.out || '').slice(-300)}` };
   });
   if (!build.ok) {
-    await rejectSubmission(sub, checks, `build failed: ${(buildOut || '').slice(-300)}`, { studentName });
+    await rejectSubmission(sub, checks, `build failed: ${oneLine(buildOut || build.detail, 240)}`, { studentName });
     return;
   }
 
-  // ---- Step 4c: tests (30s timeout) ----
+  // ---- Step 4c: tests (30s timeout, clamped to the gate deadline) ----
   let testOut = '';
   let testsOk = false;
+  let testsTimeoutMs = GATE_STEP_TIMEOUT_MS;
   const tests = await timed('tests', async () => {
-    const r = await runTests(worktreeDir, GATE_STEP_TIMEOUT_MS);
+    testsTimeoutMs = remainingMs(GATE_STEP_TIMEOUT_MS);
+    const r = await runTests(worktreeDir, testsTimeoutMs);
     testOut = r.out || '';
     testsOk = !!r.ok;
-    const suffix = r.timedOut ? ' (timed out after 30s)' : '';
+    const suffix = r.timedOut ? ` (timed out after ${Math.round(testsTimeoutMs / 1000)}s)` : '';
     return { ok: r.ok, detail: r.ok ? 'tests passed' : `tests failed${suffix}: ${(r.out || '').slice(-300)}` };
   });
   if (!tests.ok) {
-    await rejectSubmission(sub, checks, `tests failed: ${(testOut || '').slice(-300)}`, { studentName });
+    await rejectSubmission(sub, checks, `tests failed: ${oneLine(testOut || tests.detail, 240)}`, { studentName });
     return;
   }
 
@@ -663,7 +852,7 @@ async function processSubmission(sub) {
     });
     if (!ai.ok) {
       const first = (ai.blockers && ai.blockers[0]?.message) || ai.detail;
-      await rejectSubmission(sub, checks, `AI review rejected: ${String(review?.summary || first).slice(0, 200)}`, {
+      await rejectSubmission(sub, checks, `ai-review rejected: ${oneLine(String(review?.summary || first), 200)}`, {
         studentName,
         review,
       });
@@ -672,7 +861,12 @@ async function processSubmission(sub) {
   }
 
   // ---- Step 6: push merged HEAD to bare repo main (retry once after re-fetch) ----
+  // Once we push, we must finish deploy/rollback even if the deadline expires; the
+  // deadline is enforced before push and all git calls are already budget-clamped.
   const push = await (async () => {
+    if (deadlineHit()) {
+      return { ok: false, detail: `gate deadline exceeded (${GATE_DEADLINE_MS}ms) before pushing to main` };
+    }
     const attemptPush = async () => git(worktreeDir, ['push', toGitPath(CONFIG.repoDir), 'HEAD:main'], 60000, GATE_PUSH_ENV);
     let p = await attemptPush();
     if (p.ok) return { ok: true, detail: 'pushed to main' };
@@ -707,6 +901,8 @@ async function processSubmission(sub) {
   }
 
   // ---- Step 7: deploy (rollback main on failure) ----
+  // Never cut deploy short with the deadline: after the push to main, deploy or rollback
+  // must complete so main and the live pointer cannot diverge.
   const deployStep = await timed('deploy', async () => {
     let d;
     try {
@@ -717,11 +913,12 @@ async function processSubmission(sub) {
     if (d.ok) return { ok: true, detail: `deployed ${shortSha(mergedSha)}` };
 
     // Roll main back to the previous sha (server-side push: allowed by the hook via VC_GATE_PUSH).
-    if (prevMainSha) {
-      await git(worktreeDir, ['push', '--force', toGitPath(CONFIG.repoDir), `${prevMainSha}:main`], 60000, GATE_PUSH_ENV);
-    }
-    return { ok: false, detail: `deploy failed: ${String(d.error || 'unknown error').slice(0, 200)}` };
-  });
+    const rollbackMain = prevMainSha
+      ? await git(worktreeDir, ['push', '--force', toGitPath(CONFIG.repoDir), `${prevMainSha}:main`], 60000, GATE_PUSH_ENV)
+      : null;
+    const rbNote = rollbackMain && !rollbackMain.ok ? ' (main rollback also failed)' : '';
+    return { ok: false, detail: `deploy failed: ${oneLine(String(d.error || 'unknown error'), 200)}${rbNote}` };
+  }, { deadline: false });
   if (!deployStep.ok) {
     await rejectSubmission(sub, checks, deployStep.detail, { studentName });
     return;
@@ -737,7 +934,9 @@ async function processSubmission(sub) {
     t.mergedSha = mergedSha;
     t.submission.verdict = 'approved';
     t.submission.reason = null;
+    t.submission.failedCheck = null;
     t.submission.checks = checks;
+    t.submission.gateMs = Math.max(0, Date.now() - gateT0);
     if (review) t.submission.review = review;
 
     const st = findStudent(state, sub.studentId);

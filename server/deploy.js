@@ -155,16 +155,81 @@ function verifyFeatureFiles(distDir) {
       if (!name || name === 'main.js' || name === 'manifest.js') continue;
       if (!names.includes(name)) names.push(name);
     }
-    if (!names.length) return { ok: false, error: 'manifest.js lists no features' };
+    if (!names.length) return { ok: false, error: 'manifest.js lists no features', names: [] };
     for (const name of names) {
       const f = path.join(distDir, 'features', name);
       const st = fs.existsSync(f) ? fs.statSync(f) : null;
-      if (!st || st.size === 0) return { ok: false, error: `feature file missing or empty: features/${name}` };
+      if (!st || st.size === 0) return { ok: false, error: `feature file missing or empty: features/${name}`, names };
     }
-    return { ok: true, error: null };
+    return { ok: true, error: null, names };
   } catch (e) {
-    return { ok: false, error: `manifest check failed: ${String(e?.message || e).slice(0, 120)}` };
+    return { ok: false, error: `manifest check failed: ${String(e?.message || e).slice(0, 120)}`, names: [] };
   }
+}
+
+function probeBaseUrl() {
+  const raw = String(CONFIG.host || '127.0.0.1');
+  const host = raw === '0.0.0.0' || raw === '::' || raw === '' ? '127.0.0.1' : raw;
+  const lit = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  return `http://${lit}:${CONFIG.port}`;
+}
+
+/**
+ * Fetch one live URL and compare the bytes served with the file we deployed.
+ * Catches a pointer/cache/route problem that a filesystem-only health check would miss.
+ */
+async function probeLiveAsset(base, urlPath, expectedAbs) {
+  const expected = fs.readFileSync(expectedAbs);
+  let res;
+  try {
+    res = await fetch(`${base}${urlPath}`, {
+      headers: { 'cache-control': 'no-cache', 'accept-encoding': 'identity' },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(4000),
+    });
+  } catch (e) {
+    return { ok: false, error: `GET ${urlPath} failed: ${String(e?.cause?.code || e?.message || e).slice(0, 120)}` };
+  }
+  let body;
+  try {
+    body = Buffer.from(await res.arrayBuffer());
+  } catch {
+    body = Buffer.alloc(0);
+  }
+  if (res.status !== 200) return { ok: false, error: `GET ${urlPath} returned HTTP ${res.status}` };
+  if (!body.length) return { ok: false, error: `GET ${urlPath} returned an empty body` };
+  if (!body.equals(expected)) {
+    return { ok: false, error: `GET ${urlPath} body differs from deployed file (${body.length}B vs ${expected.length}B)` };
+  }
+  return { ok: true };
+}
+
+/** After switching the pointer, verify the running server actually serves the new deploy. */
+async function verifyLiveServing(sha, distDir, featureNames = []) {
+  const live = readPointer();
+  if (!live || live.sha !== sha || path.resolve(String(live.dir || '')) !== path.resolve(distDir)) {
+    return { ok: false, error: 'live pointer did not switch to the new deploy' };
+  }
+  const base = probeBaseUrl();
+  const bust = `?v=${encodeURIComponent(sha)}&_=${Date.now()}`;
+  const checksList = [
+    [`/live/index.html${bust}`, path.join(distDir, 'index.html')],
+    [`/live/manifest.js${bust}`, path.join(distDir, 'manifest.js')],
+  ];
+  for (const [urlPath, file] of checksList) {
+    const r = await probeLiveAsset(base, urlPath, file);
+    if (!r.ok) return r;
+  }
+  if (featureNames.length) {
+    const name = featureNames[0];
+    const r = await probeLiveAsset(
+      base,
+      `/live/${encodeURIComponent(sha)}/features/${encodeURIComponent(name)}`,
+      path.join(distDir, 'features', name),
+    );
+    if (!r.ok) return r;
+  }
+  return { ok: true };
 }
 
 /**
@@ -210,9 +275,33 @@ export async function deploy(sha, worktreeDir) {
       return { ok: false, sha, distDir: null, error: `health check failed: ${features.error}` };
     }
 
+    // Keep the pre-switch pointer/history so a failed live probe can restore them exactly.
+    const prevPointer = readJson(pointerPath(), null);
+    const prevHistory = listDeploys();
+
     const deployedAt = Date.now();
     writeJsonAtomic(pointerPath(), { sha, deployedAt, dir: distDir });
     pushHistory({ sha, dir: distDir, deployedAt });
+
+    // Verify through the real HTTP /live/ route (pointer cache, routing, asset bytes), not
+    // just filesystem existence. If the running server does not serve the new deploy,
+    // restore the previous pointer/history and fail so the merge queue can roll main back.
+    const liveCheck = await verifyLiveServing(sha, distDir, features.names || []);
+    if (!liveCheck.ok) {
+      if (prevPointer && prevPointer.dir && prevPointer.sha) {
+        writeJsonAtomic(pointerPath(), prevPointer);
+        writeJsonAtomic(historyPath(), prevHistory);
+      } else {
+        try {
+          fs.rmSync(pointerPath(), { force: true });
+        } catch { /* ignore */ }
+        pointerCache = { key: '', value: null, checkedAt: 0 };
+        writeJsonAtomic(historyPath(), prevHistory);
+      }
+      try { fs.rmSync(distDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      return { ok: false, sha, distDir: null, error: `live verification failed: ${liveCheck.error}` };
+    }
+
     schedulePrune();
 
     return { ok: true, sha, distDir, error: null };

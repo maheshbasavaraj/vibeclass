@@ -24,6 +24,31 @@ function getFreePort() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Every server child spawned here is tracked so a hard process exit (an assertion throw,
+// a runner kill, an uncaught error) still takes the server and its gate children down.
+// Leaked server children are also what makes `node --test test/` hang after the last test:
+// the child's stdout/stderr pipes are open handles in this process, so the event loop
+// never drains. We therefore unref the child and its pipes, and register one exit hook.
+const liveChildren = new Set();
+let exitHookInstalled = false;
+function ensureExitHook() {
+  if (exitHookInstalled) return;
+  exitHookInstalled = true;
+  process.on('exit', () => {
+    for (const child of liveChildren) {
+      try {
+        if (process.platform === 'win32') {
+          spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+        } else {
+          child.kill('SIGKILL');
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  });
+}
+
 /**
  * Spawn `node server/index.js` against a fresh temp data dir on a free port with
  * LLM_DISABLED=1 and TEACHER_PIN=1234. Resolves once /api/health responds.
@@ -70,11 +95,20 @@ export async function startServer({ extraEnv = {}, timeoutMs = 45000 } = {}) {
   child.stdout.on('data', capture);
   child.stderr.on('data', capture);
 
+  // Unref the child + its pipes so a server that outlives its test can never pin the
+  // test process's event loop (the stop() hook normally kills it first; this is the safety net).
+  ensureExitHook();
+  liveChildren.add(child);
+  child.unref();
+  if (typeof child.stdout.unref === 'function') child.stdout.unref();
+  if (typeof child.stderr.unref === 'function') child.stderr.unref();
+
   let exited = false;
   let exitInfo = null;
   child.on('exit', (code, signal) => {
     exited = true;
     exitInfo = { code, signal };
+    liveChildren.delete(child);
   });
 
   const base = `http://127.0.0.1:${port}`;
@@ -122,6 +156,7 @@ export async function startServer({ extraEnv = {}, timeoutMs = 45000 } = {}) {
         }
       }
     }
+    liveChildren.delete(child);
     cleanupDir(tmpRoot);
   }
 
@@ -150,7 +185,10 @@ function cleanupDir(dir) {
 
 /** JSON API request helper. */
 export async function api(server, method, pathname, { token, teacher, body, headers = {}, timeoutMs = 15000 } = {}) {
-  const h = { accept: 'application/json', ...headers };
+  // Never reuse keep-alive sockets: the server closes idle connections after 5s while
+  // undici keeps them ~4s, and reusing a half-closed socket surfaces as a spurious
+  // "ECONNRESET" on the next POST (seen on the claim right after a long poll loop).
+  const h = { accept: 'application/json', connection: 'close', ...headers };
   if (token) h['x-student-token'] = token;
   if (teacher) h['x-teacher-token'] = teacher;
   let payload;
