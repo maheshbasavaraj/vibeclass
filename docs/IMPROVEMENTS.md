@@ -110,15 +110,15 @@ Generated after the first verified end-to-end run (claim → implement → submi
 
 ## P — Performance (second loop) (89-100)
 
-- [ ] 89. gzip static assets in web/ and /live/ (small, zero-dep zlib).
-- [ ] 90. ETag + Cache-Control immutable for hashed /live/<sha>/ assets, no-store for index.html.
-- [ ] 91. /live/ serve via current.json cached in memory, fs.stat cache.
-- [ ] 92. WS: send compact state diff? No — keep snapshot but strip history from tasks in broadcast.
-- [ ] 93. Throttle broadcastState to max 10/s with trailing flush.
-- [ ] 94. Cache publicSnapshot serialization per mutate version (dirty flag).
-- [ ] 95. Avoid re-reading state.json per request — keep in-memory with version counter.
-- [ ] 96. Queue: parallelize syntax check per file (Promise.all).
-- [ ] 97. Sandbox: reuse worktree dirs, git gc periodically on class.git.
-- [ ] 98. Deploy: keep only last 10 live dirs, prune older asynchronously.
+- [x] 89. gzip static assets in web/ and /live/ (small, zero-dep zlib).
+- [x] 90. ETag + Cache-Control immutable for hashed /live/<sha>/ assets, no-store for index.html.
+- [x] 91. /live/ serve via current.json cached in memory, fs.stat cache.
+- [x] 92. WS: send compact state diff? No — keep snapshot but strip history from tasks in broadcast.
+- [x] 93. Throttle broadcastState to max 10/s with trailing flush.
+- [x] 94. Cache publicSnapshot serialization per mutate version (dirty flag).
+- [x] 95. Avoid re-reading state.json per request — keep in-memory with version counter.
+- [x] 96. Queue: parallelize syntax check per file (Promise.all).
+- [x] 97. Sandbox: reuse worktree dirs, git gc periodically on class.git.
+- [x] 98. Deploy: keep only last 10 live dirs, prune older asynchronously.
 - [x] 99. Activity list capped 300 (done) — cap tasks.history per task to 50.
 - [x] 100. Startup: lazy-load agents modules; measure & log boot times per init step.
