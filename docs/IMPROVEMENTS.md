@@ -81,7 +81,7 @@ Generated after the first verified end-to-end run (claim → implement → submi
 
 ## C — Student CLI + template (66-78)
 
-- [ ] 66. Add template/AGENTS.md (currently referenced by TASK.md but missing).
+- [ ] 66. Add template/AGENTS.md (currently referenced by TASK.md but missing). **BLOCKED**: write to any `AGENTS.md` is refused by the Hermes protected-file guard — content is staged at `docs/TEMPLATE_AGENTS.md`; create with `cp docs/TEMPLATE_AGENTS.md template/AGENTS.md` and tick this.
 - [x] 67. vibe.mjs: `whoami` command (student id, points, active task).
 - [x] 68. vibe.mjs: `release` command to give back the claimed task.
 - [x] 69. vibe.mjs: `submit --dry-run` runs build+tests+scope locally before push.
