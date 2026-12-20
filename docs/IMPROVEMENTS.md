@@ -170,3 +170,16 @@ Generated after the first verified end-to-end run (claim → implement → submi
 - [x] 134. Docs↔CLI drift guard (`test/docs.test.mjs`) fails if QUICKSTART stops documenting any command/flags or rejection hints.
 - [x] 135. `docs/QUICKSTART.md` updated for the new commands/flags (`tasks`, `history`, `help <cmd>`, `--json`, `--dry-run`, rejection hints, troubleshooting rows).
 - [x] 136. Test helper hardening: `Connection: close` removes the keep-alive ECONNRESET flake; spawned servers are unref'd + killed by an exit hook so `node --test test/` exits cleanly (~96s, 9/9).
+
+## Wave 3 — Audit pass after #136 (137-146)
+
+- [x] 137. Join name dedupe can collide at the 32-char cap (`"<32-char name> 2"` gets sliced back to the same name): `uniqueStudentName()` reserves suffix room, loops until free, exported + unit-tested. (done: server/auth.js, test/wave3.test.mjs)
+- [x] 138. Teacher WebSocket token is compared with `===` in `events.resolveRole`: compare via timing-safe `isTeacherToken()` from `auth.js`. (done: server/auth.js, server/events.js, test/wave3.test.mjs)
+- [x] 139. `GET /api/health` reports LLM tier availability (`disabled/main/fast` from config, no probe), `stateVersion`, limits (`maxStudents`, body KB) and node version so ops can tell heuristic-only mode apart. (done: server/routes.js, docs/API.md, test/wave3.test.mjs)
+- [x] 140. `GET /api/tasks` accepts `?status=<enum>` and `?owner=<studentId|name>` filters (validated, 400 on unknown status) and returns `total` + applied `filters`. (done: server/routes.js, docs/API.md, test/wave3.test.mjs)
+- [x] 141. `GET /api/teacher/export` (teacher-only): JSON or `?format=csv` results export — per-student points, merged tasks/points, badges, kudos, active task — for grading; never includes tokens. (done: server/routes.js, docs/API.md, test/wave3.test.mjs)
+- [ ] 142. Docs drift guard: `docs/API.md` covers every route in `API_ROUTE_TABLE` (incl. `/api/students/:id`, `/api/live/history`, `/api/teacher/queue`, kudos, export) and `test/docs.test.mjs` fails when a route is undocumented.
+- [ ] 143. Task board filter box: search tasks by title/owner/status and reclaim vertical space when filtering; persists while typing (no re-render stomping the input).
+- [ ] 144. Prune stale `data/work/helper-*` / `seed-*` worktree dirs older than 1h on boot (crashed helper runs currently leak them); exported `pruneStaleWorkDirs()` + unit test.
+- [ ] 145. Tie-aware competition ranks: snapshot leaderboard rows carry `rank` (equal points+completed share a rank), `/api/leaderboard` and the dashboard use it instead of array index.
+- [ ] 146. `vibe.mjs brief --json` emits the parsed TASK.md block as machine-readable JSON (task id, title, branch, allowed files, acceptance, workflow lines) for agents.

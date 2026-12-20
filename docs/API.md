@@ -21,7 +21,7 @@ Three kinds of caller:
 |---|---|---|
 | **Student** | Header `x-student-token: <token>` (or `?token=<token>` query, or `{"token":"<token>"}` in a JSON body, or `Authorization: Bearer <token>`). | The 24-hex-char token is issued by `POST /api/join` and is embedded in the git clone URL (`http://<studentId>:<token>@host:port/git/class.git`). `vibe.mjs` reads it from `git remote get-url origin` and always sends `x-student-token`. |
 | **Teacher** | Header `x-teacher-token: <teacherToken>` or `Authorization: Bearer <teacherToken>`. | The teacher token is returned by `POST /api/teacher/login` (body `{ "pin": "..." }`). A student token is **not** accepted as a teacher token. |
-| **Anonymous** | None. | `GET /api/health`, `GET /api/state`, `GET /api/tasks`, `GET /api/leaderboard`, `POST /api/join`, `GET /api/tasks/:id/brief`, the dashboard, `/live/*` and WebSocket "spectator" connections. |
+| **Anonymous** | None. | `GET /api/health`, `GET /api/state`, `GET /api/tasks`, `GET /api/leaderboard`, `GET /api/students/:id`, `GET /api/live/history`, `POST /api/join`, `GET /api/tasks/:id/brief`, the dashboard, `/live/*` and WebSocket "spectator" connections. |
 
 Examples below assume:
 
@@ -39,7 +39,7 @@ TT=<your teacher token>                 # exported from POST /api/teacher/login
 
 ### `GET /api/health`
 
-Liveness + detail for the dashboard and ops scripts. No auth. Includes sprint phase/number, the live sha, queue depth, student count, server uptime and RSS memory.
+Liveness + detail for the dashboard and ops scripts. No auth. Includes sprint phase/number, the live sha, queue depth, student count, server uptime and RSS memory, the mutation `stateVersion`, `llm` tier availability from config (`llm.mode`: `configured` | `none` | `disabled`, no network probe), limits and the node version.
 
 ```bash
 curl -s $BASE/api/health
@@ -57,9 +57,15 @@ curl -s $BASE/api/health
   "uptimeSec": 3600,
   "uptimeMs": 3600000,
   "memoryMB": 78.4,
+  "stateVersion": 412,
+  "llm": { "disabled": false, "main": true, "fast": true, "mode": "configured" },
+  "limits": { "maxStudents": 80, "maxBodyKB": 256 },
+  "node": "v22.14.0",
   "serverNow": 1797736074730
 }
 ```
+
+`llm.mode` is `disabled` when `LLM_DISABLED=1`, `configured` when an HTTP provider (main `LLM_BASE_URL`+`LLM_MODEL` or fast `LLM_FAST_MODEL`+`LLM_FAST_BASE_URL`) is set, and `none` otherwise (the `hermes` CLI may still be probed lazily at call time; every agent job falls back to a heuristic when no provider answers).
 
 ### `GET /api/state`
 
@@ -96,13 +102,31 @@ curl -s $BASE/api/state
 
 The task list (same `Task` objects as `state.tasks`), plus queue depth. No auth. Handy for the dashboard and external agents that only want tasks.
 
+Optional filters (both validated, combined with AND):
+
+| Query | Meaning |
+|---|---|
+| `?status=<status>` | One of `backlog`, `claimed`, `submitted`, `gating`, `rejected`, `merged`. Unknown values return `400 {"error":"Unknown status filter …"}`. |
+| `?owner=<studentId\|name>` | Only tasks claimed by that student (id like `s1` or display name, case-insensitive). |
+
 ```bash
 curl -s $BASE/api/tasks
+curl -s "$BASE/api/tasks?status=backlog"
+curl -s "$BASE/api/tasks?status=claimed&owner=Asha"
 ```
 
 ```json
-{ "tasks": [ /* Task objects */ ], "count": 3, "queue": 0, "serverNow": 1797736074730 }
+{
+  "tasks": [ /* Task objects */ ],
+  "count": 3,
+  "total": 12,
+  "filters": { "status": null, "owner": null },
+  "queue": 0,
+  "serverNow": 1797736074730
+}
 ```
+
+`count` is the number of filtered tasks, `total` the unfiltered board size, and `filters` echoes the applied filters (`null` when unset).
 
 ### `GET /api/leaderboard`
 
@@ -119,6 +143,40 @@ curl -s $BASE/api/leaderboard
   ],
   "updatedAt": 1797736074730
 }
+```
+
+### `GET /api/students/:id`
+
+Public student profile. No auth. `404 {"error":"Student not found"}` for an unknown id.
+
+```bash
+curl -s $BASE/api/students/s6
+```
+
+```jsonc
+{
+  "student": { "id": "s6", "name": "Bhav2", "color": "#facc15", "points": 20, "completed": 1, "helpers": 0, "online": true, "joinedAt": 0, "badges": [ { "id": "first_merge", "at": 0, "sprint": 1 } ], "badgeCount": 1 },
+  "rank": 1,
+  "totalStudents": 14,
+  "activeTask": { "id": 3, "title": "Flashcard deck", "status": "claimed", "points": 20, "difficulty": "medium" },
+  "mergedTasks": [ { "id": 1, "title": "Clock widget", "points": 10, "difficulty": "easy", "sprint": 1, "mergedSha": "a5e7a43…", "mergedAt": 0, "attempt": 1 } ],
+  "badgeProgress": [ { "id": "hat_trick", "label": "Hat Trick", "emoji": "🎩", "description": "Merge 3 tasks", "current": 1, "target": 3, "ratio": 0.33 } ],
+  "badgeCatalog": [ /* the 9 badge definitions */ ],
+  "kudos": [ { "reason": "Clean first merge", "points": 5, "ts": 0, "sprint": 1 } ],
+  "serverNow": 1797736074730
+}
+```
+
+### `GET /api/live/history`
+
+Deploy history for the live preview. No auth. Returns the currently deployed build plus the last deploys (sha, task, timestamps) — the dashboard's Deploy History panel and the teacher's history-aware rollback are fed from this.
+
+```bash
+curl -s $BASE/api/live/history
+```
+
+```jsonc
+{ "current": { "sha": "a5e7a43…", "deployedAt": 0, "url": "/live/?v=a5e7a43…" }, "history": [ /* newest first */ ] }
 ```
 
 ### `POST /api/join`
@@ -244,6 +302,9 @@ Every teacher endpoint below needs `-H "x-teacher-token: $TT"` (or `Authorizatio
 | `POST /api/teacher/rollback` | `{ "sha": "<deployed sha>" }` | `{ ok, … }` | Points `/live/` back at an earlier deployed build. |
 | `POST /api/teacher/reset` | — | `{ ok:true }` | Clears tasks/activity/points and returns to `lobby`; students are kept. |
 | `POST /api/teacher/students/:id/kick` | — | `{ ok:true }` | Removes a student, releases their unmerged task. `404 Student not found`. |
+| `POST /api/teacher/students/:id/kudos` | `{ reason?, points? }` | `{ ok:true, kudos }` | Shout-out to one student: `reason` trimmed to 140 chars (default `Great work!`), bonus `points` clamped 0–50, recorded in `state.kudos` (last 100), activity-logged and toasted. `400 reason must be a string`, `404 Student not found`. |
+| `GET /api/teacher/queue` | — | `{ depth, pending, running, jobs, gating, updatedAt, serverNow }` | Live gate-queue view: pending/running jobs with `position`, `sha`, `branch`, `taskId`, `studentName`, `waitMs`, plus in-flight `submitted`/`gating` tasks. |
+| `GET /api/teacher/export` | — (query `?format=json\|csv`) | JSON report or CSV download | Token-free grading export: one row per student with `studentId, name, points, mergedTasks, mergedPoints, completed, helpers, badges, activeTask, kudos, kudosPoints, joinedAt`; JSON adds `session`, `totals` and the last 40 `kudos`. CSV carries `Content-Disposition: attachment`. `400 format must be json or csv`. |
 
 Sample:
 

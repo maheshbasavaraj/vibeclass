@@ -15,6 +15,8 @@ import {
   transitionTask,
   addHistory,
   badgeSummary,
+  TASK_STATUSES,
+  getStateVersion,
 } from './state.js';
 import { toast } from './events.js';
 import {
@@ -26,6 +28,7 @@ import {
   sanitizeName,
   NAME_MIN,
   NAME_MAX,
+  MAX_STUDENTS,
 } from './auth.js';
 import { handleGit, setSubmissionHandler, notifyBranchPush } from './git-server.js';
 import { createStaticMiddleware } from './gate/static.js';
@@ -288,6 +291,7 @@ const API_ROUTE_TABLE = [
   ['POST', '/teacher/rollback'],
   ['POST', '/teacher/reset'],
   ['GET', '/teacher/queue'],
+  ['GET', '/teacher/export'],
   ['POST', '/teacher/students/:id/kick'],
   ['POST', '/teacher/students/:id/kudos'],
 ];
@@ -307,6 +311,26 @@ const MAX_API_BODY_BYTES = 256 * 1024;
 function clientIp(req) {
   const addr = (req.socket && req.socket.remoteAddress) || (req.connection && req.connection.remoteAddress) || 'unknown';
   return String(addr).replace(/^::ffff:/, '');
+}
+
+/** Config-level LLM tier status (no network / CLI probe — safe to call from /health). */
+function llmStatus() {
+  const l = CONFIG.llm || {};
+  const disabled = !!l.disabled;
+  const main = !disabled && !!(l.baseUrl && l.model);
+  const fast = !disabled && !!(l.fastModel && (l.fastBaseUrl || l.baseUrl));
+  return {
+    disabled,
+    main,
+    fast,
+    mode: disabled ? 'disabled' : main || fast ? 'configured' : 'none',
+  };
+}
+
+/** RFC-4180 CSV cell escaping. */
+function csvCell(v) {
+  const s = v == null ? '' : String(v);
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
 export function createRoutes() {
@@ -383,6 +407,10 @@ export function createRoutes() {
         uptimeSec: Math.round(uptimeSec),
         uptimeMs: Math.round(uptimeSec * 1000),
         memoryMB: Math.round((mem.rss / 1048576) * 10) / 10,
+        stateVersion: getStateVersion(),
+        llm: llmStatus(),
+        limits: { maxStudents: MAX_STUDENTS, maxBodyKB: Math.round(MAX_API_BODY_BYTES / 1024) },
+        node: process.version,
         serverNow: Date.now(),
       });
     })
@@ -399,7 +427,32 @@ export function createRoutes() {
     '/tasks',
     h(async (req, res) => {
       const snap = publicSnapshot();
-      res.json({ tasks: snap.tasks, count: snap.tasks.length, queue: snap.queue, serverNow: snap.serverNow });
+      const statusQ = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : '';
+      const ownerQ = typeof req.query.owner === 'string' ? req.query.owner.trim() : '';
+      if (statusQ && !TASK_STATUSES.includes(statusQ)) {
+        return res.status(400).json({ error: `Unknown status filter "${statusQ}" (use one of: ${TASK_STATUSES.join(', ')})` });
+      }
+      const owner = ownerQ.slice(0, 40);
+      let tasks = snap.tasks || [];
+      if (statusQ) tasks = tasks.filter((t) => t && t.status === statusQ);
+      if (owner) {
+        // Match a student id (s1) or display name (case-insensitive) against claimedBy.
+        const wanted = owner.toLowerCase();
+        const ids = new Set(
+          (snap.students || [])
+            .filter((s) => s && (String(s.id).toLowerCase() === wanted || String(s.name || '').toLowerCase() === wanted))
+            .map((s) => s.id)
+        );
+        tasks = tasks.filter((t) => t && t.claimedBy && ids.has(t.claimedBy));
+      }
+      res.json({
+        tasks,
+        count: tasks.length,
+        total: (snap.tasks || []).length,
+        filters: { status: statusQ || null, owner: owner || null },
+        queue: snap.queue,
+        serverNow: snap.serverNow,
+      });
     })
   );
 
@@ -1321,6 +1374,100 @@ export function createRoutes() {
         celebration: true,
       });
       return res.json({ ok: true, kudos: outcome.kudos });
+    })
+  );
+
+  // Teacher results export (item 141): JSON or CSV, token-free, for grading/archiving.
+  api.get(
+    '/teacher/export',
+    h(async (req, res) => {
+      if (!requireTeacher(req, res)) return;
+      const format = String((req.query && req.query.format) || 'json').trim().toLowerCase();
+      if (!['json', 'csv'].includes(format)) {
+        return res.status(400).json({ error: 'format must be json or csv' });
+      }
+      const st = getState();
+      const snap = publicSnapshot();
+      const now = Date.now();
+      const rawStudents = Object.values(st.students || {}).filter((s) => s && typeof s === 'object');
+      const mergedByStudent = new Map();
+      for (const t of st.tasks || []) {
+        if (!t || t.status !== 'merged' || !t.claimedBy) continue;
+        const row = mergedByStudent.get(t.claimedBy) || { count: 0, points: 0 };
+        row.count += 1;
+        row.points += Number(t.points) || 0;
+        mergedByStudent.set(t.claimedBy, row);
+      }
+      const kudosByStudent = new Map();
+      for (const k of Array.isArray(st.kudos) ? st.kudos : []) {
+        if (!k || !k.studentId) continue;
+        const row = kudosByStudent.get(k.studentId) || { count: 0, points: 0 };
+        row.count += 1;
+        row.points += Number(k.points) || 0;
+        kudosByStudent.set(k.studentId, row);
+      }
+      const rows = rawStudents
+        .map((s) => {
+          const merged = mergedByStudent.get(s.id) || { count: 0, points: 0 };
+          const kudos = kudosByStudent.get(s.id) || { count: 0, points: 0 };
+          const active = (snap.tasks || []).find(
+            (t) => t && t.claimedBy === s.id && ['claimed', 'submitted', 'gating', 'rejected'].includes(t.status)
+          );
+          return {
+            studentId: s.id,
+            name: s.name,
+            points: Number(s.points) || 0,
+            mergedTasks: merged.count,
+            mergedPoints: merged.points,
+            completed: Number(s.completed) || 0,
+            helpers: Number(s.helpers) || 0,
+            badges: Array.isArray(s.badges) ? s.badges.length : 0,
+            activeTask: active ? active.title : '',
+            kudos: kudos.count,
+            kudosPoints: kudos.points,
+            joinedAt: Number(s.joinedAt) || null,
+          };
+        })
+        .sort(
+          (a, b) =>
+            b.points - a.points || b.mergedTasks - a.mergedTasks || String(a.name).localeCompare(String(b.name))
+        );
+      const totals = {
+        students: rows.length,
+        points: rows.reduce((n, r) => n + r.points, 0),
+        mergedTasks: rows.reduce((n, r) => n + r.mergedTasks, 0),
+      };
+      if (format === 'csv') {
+        const cols = [
+          'studentId', 'name', 'points', 'mergedTasks', 'mergedPoints', 'completed',
+          'helpers', 'badges', 'activeTask', 'kudos', 'kudosPoints', 'joinedAt',
+        ];
+        const lines = [cols.join(',')];
+        for (const r of rows) lines.push(cols.map((c) => csvCell(r[c])).join(','));
+        const stamp = new Date(now).toISOString().replace(/[:T]/g, '-').slice(0, 16);
+        try {
+          res.set('Content-Type', 'text/csv; charset=utf-8');
+          res.set('Content-Disposition', `attachment; filename="vibeclass-results-${stamp}.csv"`);
+        } catch {}
+        return res.send(`${lines.join('\r\n')}\r\n`);
+      }
+      return res.json({
+        exportedAt: now,
+        session: {
+          sprint: st.session.sprint.number,
+          phase: st.session.sprint.phase,
+          goal: st.session.goal || '',
+        },
+        totals,
+        students: rows,
+        kudos: (Array.isArray(st.kudos) ? st.kudos : []).slice(-40).map((k) => ({
+          ts: k.ts,
+          student: k.student || '',
+          reason: k.reason,
+          points: k.points,
+          sprint: k.sprint,
+        })),
+      });
     })
   );
 

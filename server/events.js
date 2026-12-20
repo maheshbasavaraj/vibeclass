@@ -1,7 +1,7 @@
 // VibeClass — WebSocket fanout + throttled/coalesced state broadcasting.
 import { WebSocketServer, WebSocket } from 'ws';
-import { getState, publicSnapshot } from './state.js';
-import { findStudentByToken } from './auth.js';
+import { publicSnapshot } from './state.js';
+import { findStudentByToken, isTeacherToken } from './auth.js';
 
 let wss = null;
 let stateTimer = null;
@@ -98,10 +98,8 @@ function resolveRole(token) {
   if (found) {
     return { role: 'student', studentId: found.student.id, name: found.student.name };
   }
-  try {
-    const tt = getState().session && getState().session._teacherToken;
-    if (tt && token === tt) return { role: 'teacher', studentId: null, name: 'Teacher' };
-  } catch {}
+  // Timing-safe compare (never a plain `===` on the teacher token).
+  if (isTeacherToken(token)) return { role: 'teacher', studentId: null, name: 'Teacher' };
   return spectator;
 }
 

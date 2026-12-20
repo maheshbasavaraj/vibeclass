@@ -42,6 +42,28 @@ function cleanName(raw) {
   return sanitizeName(raw) || 'Student';
 }
 
+/**
+ * Pick a display name not already taken (case-insensitive).
+ * Reserves room for the " 2", " 3" … suffix inside NAME_MAX so the suffix is never
+ * sliced off — which used to make a 32-char name collide with itself on rejoin.
+ */
+export function uniqueStudentName(existingNames, rawBase) {
+  const taken = new Set();
+  for (const n of Array.isArray(existingNames) ? existingNames : []) {
+    const k = String(n == null ? '' : n).trim().toLowerCase();
+    if (k) taken.add(k);
+  }
+  const base = cleanName(rawBase);
+  if (!taken.has(base.toLowerCase())) return base;
+  for (let n = 2; n < 10000; n += 1) {
+    const suffix = ` ${n}`;
+    const stem = base.slice(0, Math.max(1, NAME_MAX - suffix.length)).trim();
+    const cand = `${stem}${suffix}`;
+    if (!taken.has(cand.toLowerCase())) return cand;
+  }
+  return base;
+}
+
 export async function createStudent(rawName) {
   const name = cleanName(rawName);
   const token = crypto.randomBytes(12).toString('hex'); // 24 hex chars
@@ -50,14 +72,8 @@ export async function createStudent(rawName) {
     if (existing.length >= MAX_STUDENTS) {
       return { full: true, max: MAX_STUDENTS };
     }
-    const names = new Set(existing.map((s) => String(s.name || '').toLowerCase()));
-    let finalName = name;
-    if (names.has(finalName.toLowerCase())) {
-      let n = 2;
-      while (names.has(`${name} ${n}`.toLowerCase())) n += 1;
-      finalName = `${name} ${n}`;
-    }
-    finalName = finalName.slice(0, NAME_MAX);
+    const names = existing.map((s) => s.name);
+    const finalName = uniqueStudentName(names, name);
     const nums = existing
       .map((s) => Number(String(s.id || '').replace(/^s/i, '')))
       .filter((n) => Number.isFinite(n));
@@ -115,11 +131,8 @@ function bearerToken(req) {
   return m ? m[1].trim() : null;
 }
 
-export function isTeacher(req) {
-  if (!req || !req.headers) return false;
-  let token = req.headers['x-teacher-token'];
-  if (Array.isArray(token)) token = token[0];
-  if (typeof token !== 'string' || !token.trim()) token = bearerToken(req);
+/** Timing-safe check of a teacher token value (used by HTTP auth and WS upgrade). */
+export function isTeacherToken(token) {
   if (typeof token !== 'string' || !token.trim()) return false;
   let expected;
   try {
@@ -128,6 +141,14 @@ export function isTeacher(req) {
     return false;
   }
   return safeEqual(token.trim(), expected);
+}
+
+export function isTeacher(req) {
+  if (!req || !req.headers) return false;
+  let token = req.headers['x-teacher-token'];
+  if (Array.isArray(token)) token = token[0];
+  if (typeof token !== 'string' || !token.trim()) token = bearerToken(req);
+  return isTeacherToken(token);
 }
 
 export function basicAuth(req) {
