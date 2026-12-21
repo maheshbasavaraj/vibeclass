@@ -372,6 +372,8 @@ In-memory token buckets (lazy refill, no timers), keyed by client IP or student 
 | `POST /api/teacher/login` | client IP | 10 | 0.2 / s | Slows PIN guessing; still choose a strong `TEACHER_PIN`. |
 | `git-receive-pack` (push) | client IP | 20 | 0.5 / s | Plain-text `429` with `Retry-After`. |
 
+By default the client IP is the socket address. Behind a reverse proxy set `TRUST_PROXY=1` to key on the left-most `X-Forwarded-For` entry instead (ignored otherwise — the header is client-spoofable).
+
 ## Logging and secrets
 
 Every request is logged to `server.log` as `<iso> METHOD <path-without-query> <status> <ms>` — query strings are stripped so `?token=` never reaches the log. Event log lines pass through a redactor that masks URL userinfo (`http://***@host`), `Bearer`/`Basic` values, and `token`/`pin`/`password`/`x-teacher-token`/`x-student-token`-style fields. The teacher PIN is never written to `server.log` (see [SECURITY](SECURITY.md)).

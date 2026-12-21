@@ -1743,6 +1743,10 @@ function testCounts(t) {
 
 function auditLines(hdata, t, counts) {
   if (hdata.error) return [`⚠ audit error: ${String(hdata.error).slice(0, 240)}`];
+  if (hdata.skipped) {
+    const why = hdata.reason ? String(hdata.reason).slice(0, 240) : 'gate queue busy — health audit skipped';
+    return [`⏭ ${why}`];
+  }
   const out = (t && t.out ? String(t.out) : '') || (hdata.build && hdata.build.out ? String(hdata.build.out) : '');
   const lines = out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
   if (!lines.length) return [];

@@ -29,6 +29,7 @@ export const CONFIG = {
   queueFile: path.join(dataDir, 'queue.json'),
   port,
   host,
+  trustProxy: process.env.TRUST_PROXY === '1', // honour X-Forwarded-For for rate-limit keys only when set
   publicUrl: process.env.PUBLIC_URL || `http://localhost:${port}`,
   teacherPin: process.env.TEACHER_PIN ? String(process.env.TEACHER_PIN).trim() : null, // env override; otherwise state.session.teacherPin
   sprintDurationSec: envNum('SPRINT_SEC', 600),

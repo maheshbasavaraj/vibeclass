@@ -208,8 +208,10 @@ function collectTestFiles(dir) {
 /** node --test on test/ files in dir, 30s timeout (child process tree is killed on timeout). */
 export async function runTests(dir, timeoutMs = GATE_STEP_TIMEOUT_MS) {
   const files = collectTestFiles(dir);
-  const args = files.length ? ['--test', ...files] : ['--test'];
-  const r = await runCmd(process.execPath, args, { cwd: dir, timeoutMs });
+  // No test/ files: don't fall back to bare `node --test`, which would walk node_modules
+  // and can blow the 30 s step timeout (item 176). Report "no tests found" as a pass.
+  if (!files.length) return { ok: true, out: 'no tests found', ms: 0, timedOut: false };
+  const r = await runCmd(process.execPath, ['--test', ...files], { cwd: dir, timeoutMs });
   return { ok: r.ok, out: combined(r, 6000), ms: r.ms, timedOut: !!r.timedOut };
 }
 

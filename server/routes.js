@@ -314,6 +314,12 @@ const API_ROUTES = API_ROUTE_TABLE.map(([method, pattern]) => {
 const MAX_API_BODY_BYTES = 256 * 1024;
 
 function clientIp(req) {
+  if (CONFIG.trustProxy) {
+    const hdr = req.headers && req.headers['x-forwarded-for'];
+    const raw = Array.isArray(hdr) ? hdr[0] : hdr;
+    const first = String(raw || '').split(',')[0].trim();
+    if (first && first.length <= 64) return first.replace(/^::ffff:/, '');
+  }
   const addr = (req.socket && req.socket.remoteAddress) || (req.connection && req.connection.remoteAddress) || 'unknown';
   return String(addr).replace(/^::ffff:/, '');
 }
@@ -448,6 +454,20 @@ export function createRoutes() {
             .filter((s) => s && (String(s.id).toLowerCase() === wanted || String(s.name || '').toLowerCase() === wanted))
             .map((s) => s.id)
         );
+        // Departed students (item 173): resolve a display name through the raw task
+        // history ("Claimed by <name>") so a kicked student's merged tasks stay filterable.
+        const st = getState();
+        for (const t of (st && Array.isArray(st.tasks) ? st.tasks : [])) {
+          if (!t || !t.claimedBy) continue;
+          if (String(t.claimedBy).toLowerCase() === wanted) { ids.add(t.claimedBy); continue; }
+          const hist = Array.isArray(t.history) ? t.history : [];
+          const claimedName = hist.some((e) => {
+            if (!e || typeof e.text !== 'string') return false;
+            const m = e.text.match(/^Claimed by (.+)$/i);
+            return !!m && m[1].trim().toLowerCase() === wanted;
+          });
+          if (claimedName) ids.add(t.claimedBy);
+        }
         tasks = tasks.filter((t) => t && t.claimedBy && ids.has(t.claimedBy));
       }
       res.json({
@@ -717,6 +737,7 @@ export function createRoutes() {
           if (!moved.ok) return { status: 409, error: `Task cannot be released (${moved.error})` };
           task.claimedBy = null;
           task.claimedAt = null;
+          task.submission = null;
           addActivity(state, {
             type: 'release',
             text: `↩️ ${st.name} released "${task.title}"`,
@@ -1215,6 +1236,7 @@ export function createRoutes() {
         if (!moved.ok) return { status: 409, error: `Task cannot be released (${moved.error})` };
         task.claimedBy = null;
         task.claimedAt = null;
+        task.submission = null;
         addActivity(state, {
           type: 'release',
           text: `↩️ Teacher released "${task.title}"`,
@@ -1536,6 +1558,7 @@ export function createRoutes() {
               task.claimedBy = null;
               task.claimedAt = null;
             }
+            task.submission = null;
             addHistory(task, { event: 'released', text: `Released (${st.name} left)` });
           }
         }
