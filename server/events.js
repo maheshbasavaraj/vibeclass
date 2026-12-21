@@ -132,6 +132,26 @@ function handleConnection(ws, req, info) {
   } catch {}
 }
 
+/**
+ * Close every live socket belonging to a student (called after a teacher kick).
+ * Without this the kicked student's tab stays connected as a student role, keeps
+ * counting as online and keeps receiving toasts/state. Returns how many were closed.
+ */
+export function evictStudent(studentId) {
+  let closed = 0;
+  if (!wss || !studentId) return 0;
+  for (const [ws, info] of roles) {
+    try {
+      if (info && info.role === 'student' && info.studentId === studentId) {
+        roles.delete(ws);
+        closed += 1;
+        try { ws.close(4001, 'Removed from session'); } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+  }
+  return closed;
+}
+
 export function getOnlineIds() {
   const ids = new Set();
   if (!wss) return ids;

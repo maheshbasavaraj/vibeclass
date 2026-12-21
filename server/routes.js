@@ -18,7 +18,7 @@ import {
   TASK_STATUSES,
   getStateVersion,
 } from './state.js';
-import { toast } from './events.js';
+import { toast, evictStudent } from './events.js';
 import {
   createStudent,
   findStudentByToken,
@@ -1271,7 +1271,8 @@ export function createRoutes() {
     '/teacher/sprint/end',
     h(async (req, res) => {
       if (!requireTeacher(req, res)) return;
-      await endSprintNow();
+      const result = await endSprintNow();
+      if (!result.ok) return res.status(409).json({ ok: false, error: result.error || 'No sprint is running' });
       return res.json({ ok: true });
     })
   );
@@ -1534,7 +1535,10 @@ export function createRoutes() {
         return { status: 200, name: st.name };
       });
       if (outcome.status !== 200) return res.status(outcome.status).json({ error: outcome.error });
-      return res.json({ ok: true });
+      // Drop the kicked student's live dashboard sockets so they stop being counted online.
+      const evicted = evictStudent(sid);
+      toast(`👋 ${outcome.name} was removed from the session`, 'warn', { student: outcome.name });
+      return res.json({ ok: true, evicted });
     })
   );
 

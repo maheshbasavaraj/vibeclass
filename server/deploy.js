@@ -314,10 +314,18 @@ export async function deploy(sha, worktreeDir) {
 /** Point live back at an earlier deploy from history (full sha or unique prefix). */
 export async function rollback(sha) {
   try {
-    const key = String(sha || '');
+    const key = String(sha || '').trim();
     if (!key) return { ok: false, error: 'missing sha' };
     const hist = listDeploys();
-    const entry = hist.find((e) => e && e.sha && (e.sha === key || e.sha.startsWith(key) || key.startsWith(e.sha)));
+    // Exact sha wins; otherwise only an unambiguous prefix of a history sha matches
+    // (previously `key.startsWith(e.sha)` accepted a full sha with arbitrary trailing junk).
+    const usable = hist.filter((e) => e && e.sha && e.dir);
+    let entry = usable.find((e) => e.sha === key);
+    if (!entry) {
+      const matches = usable.filter((e) => e.sha.startsWith(key));
+      if (matches.length > 1) return { ok: false, error: `ambiguous sha prefix: ${key}` };
+      entry = matches[0];
+    }
     if (!entry) return { ok: false, error: `no deploy found for ${key}` };
     if (!fs.existsSync(path.join(entry.dir, 'index.html'))) {
       return { ok: false, error: 'deploy directory no longer exists on disk' };

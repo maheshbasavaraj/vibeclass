@@ -112,26 +112,33 @@ async function installHooks(repoDir) {
 // ---------------------------------------------------------------------------
 
 let submissionHandler = null;
-const recentPushes = new Map(); // sha → ts (guards against double-notifying one push)
+const recentPushes = new Map(); // dedupe key → ts (guards against double-notifying one push)
 
 export function setSubmissionHandler(fn) {
   if (typeof fn === 'function') submissionHandler = fn;
 }
 
-function markPush(sha) {
+// Key includes student + branch + sha: keying on sha alone meant two students pushing the
+// same commit (e.g. an unchanged branch at the same base) suppressed the second submission.
+function pushKey(student, branch, sha) {
+  return `${student?.id || ''}|${branch || ''}|${sha || ''}`;
+}
+
+function markPush(student, branch, sha) {
   const now = Date.now();
   for (const [k, t] of recentPushes) {
     if (now - t > 120000) recentPushes.delete(k);
   }
-  if (recentPushes.has(sha)) return false;
-  recentPushes.set(sha, now);
+  const key = pushKey(student, branch, sha);
+  if (recentPushes.has(key)) return false;
+  recentPushes.set(key, now);
   return true;
 }
 
 /** Notify the registered submission handler that `student` pushed `sha` to `branch`. */
 export async function notifyBranchPush(student, branch, sha) {
   if (!submissionHandler || !student || !branch || !sha) return null;
-  if (!markPush(sha)) return null;
+  if (!markPush(student, branch, sha)) return null;
   try {
     return await submissionHandler({ student, branch, sha });
   } catch (err) {

@@ -74,10 +74,15 @@ export async function createStudent(rawName) {
     }
     const names = existing.map((s) => s.name);
     const finalName = uniqueStudentName(names, name);
+    // Monotonic student id (persisted counter): never reuse the id of a kicked student,
+    // whose merged tasks still carry that claimedBy id in task history/export.
+    if (!state.counters) state.counters = { task: 0, activity: 0, submission: 0, kudos: 0, student: 0 };
     const nums = existing
       .map((s) => Number(String(s.id || '').replace(/^s/i, '')))
       .filter((n) => Number.isFinite(n));
-    const nextId = (nums.length ? Math.max(...nums) : 0) + 1;
+    const highest = Math.max(Number(state.counters.student) || 0, nums.length ? Math.max(...nums) : 0);
+    const nextId = highest + 1;
+    state.counters.student = nextId;
     // Pick the first palette color not already in heavy use (falls back to modulo).
     const color = PALETTE[existing.length % PALETTE.length];
     const st = {

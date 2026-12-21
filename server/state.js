@@ -108,7 +108,7 @@ function defaultState() {
     tasks: [],
     activity: [],
     kudos: [], // teacher kudos: [{ id, ts, studentId, student, reason, points, sprint }]
-    counters: { task: 0, activity: 0, submission: 0, kudos: 0 },
+    counters: { task: 0, activity: 0, submission: 0, kudos: 0, student: 0 },
   };
 }
 
@@ -206,6 +206,7 @@ function sanitizeState(st) {
   st.counters.activity = clampInt(st.counters.activity, 0, 100000000, 0);
   st.counters.submission = clampInt(st.counters.submission, 0, 100000000, 0);
   st.counters.kudos = clampInt(st.counters.kudos, 0, 1000000, 0);
+  st.counters.student = clampInt(st.counters.student, 0, 1000000, 0);
 
   // --- students ---
   const validIds = new Set();
@@ -324,6 +325,13 @@ function mergeState(def, loaded) {
   );
   out.counters.kudos = Math.max(Number(out.counters.kudos) || 0, ...out.kudos.map((k) => Number(k?.id) || 0), 0);
   out.counters.submission = Number(out.counters.submission) || 0;
+  // Student ids must never be recycled: a kicked student's merged tasks keep their
+  // claimedBy id, so a reused id would inherit that history on /api/students/:id and export.
+  out.counters.student = Math.max(
+    Number(out.counters.student) || 0,
+    ...Object.values(out.students).map((s) => Number(String(s?.id || '').replace(/^s/i, '')) || 0),
+    0
+  );
 
   return sanitizeState(out);
 }

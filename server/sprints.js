@@ -369,10 +369,13 @@ export async function extendSprint(sec) {
 }
 
 export async function endSprintNow() {
+  let out;
   try {
-    const did = await mutate((state) => {
+    out = await mutate((state) => {
       const sp = state.session.sprint;
-      if (sp.phase !== 'sprint') return false;
+      if (sp.phase !== 'sprint') {
+        return { ok: false, error: `No sprint is running (phase: ${sp.phase})` };
+      }
       sp.phase = 'freeze';
       sp.endsAt = Date.now() + FREEZE_GRACE_MS;
       sp.remainingMs = null;
@@ -381,13 +384,16 @@ export async function endSprintNow() {
         text: `⏰ Teacher ended sprint ${sp.number} — freeze (20s grace)`,
         level: 'warn',
       });
-      return true;
+      return { ok: true, phase: sp.phase };
     });
-    if (did) {
-      toast('⏰ Time! Freeze', 'warn', { sound: 'freeze', phase: 'freeze' });
-      broadcastState();
-    }
-  } catch {}
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err) };
+  }
+  if (out.ok) {
+    toast('⏰ Time! Freeze', 'warn', { sound: 'freeze', phase: 'freeze' });
+    broadcastState();
+  }
+  return out;
 }
 
 function normalizeNewTask(t) {
@@ -648,7 +654,9 @@ export async function resetSession() {
     await mutate((state) => {
       state.tasks = [];
       state.activity = [];
-      state.counters = { task: 0, activity: 0, submission: 0 };
+      // Keep the student id counter across resets so ids are never recycled.
+      const keepStudentCounter = Math.max(0, Number(state.counters && state.counters.student) || 0);
+      state.counters = { task: 0, activity: 0, submission: 0, kudos: 0, student: keepStudentCounter };
       for (const st of Object.values(state.students || {})) {
         if (!st) continue;
         st.points = 0;
@@ -657,7 +665,6 @@ export async function resetSession() {
         st.badges = []; // badges are tied to the run they were earned in
       }
       state.kudos = [];
-      if (!state.counters) state.counters = { task: 0, activity: 0, submission: 0, kudos: 0 };
       state.counters.kudos = 0;
       const sp = state.session.sprint;
       sp.number = 0;
