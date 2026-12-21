@@ -1,5 +1,5 @@
 // VibeClass — sprint phase machine (lobby → sprint → freeze → review → between).
-import { getState, mutate, addActivity, slugify, makeTask, transitionTask, addHistory, invalidateSnapshot } from './state.js';
+import { getState, mutate, addActivity, slugify, makeTask, transitionTask, addHistory } from './state.js';
 import { broadcastState, toast } from './events.js';
 
 let ticker = null;
@@ -299,47 +299,73 @@ export async function startSprint({ by = 'teacher' } = {}) {
   }
 }
 
-export function pauseSprint() {
-  const sp = getState().session.sprint;
-  if (sp.remainingMs != null) return;
-  if (sp.phase !== 'sprint' && sp.phase !== 'freeze' && sp.phase !== 'between') return;
-  if (!sp.endsAt) return;
-  const remaining = Math.max(0, Number(sp.endsAt) - Date.now());
-  sp.remainingMs = remaining;
-  sp.endsAt = null;
-  invalidateSnapshot();
-  mutate(() => {}).catch(() => {});
-  toast('⏸️ Sprint paused', 'warn', { sound: 'pause' });
-}
-
-export function resumeSprint() {
-  const sp = getState().session.sprint;
-  if (sp.remainingMs == null) return;
-  const remaining = Math.max(0, Number(sp.remainingMs) || 0);
-  sp.remainingMs = null;
-  sp.endsAt = Date.now() + remaining;
-  invalidateSnapshot();
-  mutate(() => {}).catch(() => {});
-  toast('▶️ Sprint resumed', 'info', { sound: 'resume' });
-}
-
-export function extendSprint(sec) {
-  const add = Math.round(Number(sec));
-  if (!Number.isFinite(add) || add <= 0) return;
-  const clamped = Math.min(3600, add);
-  const sp = getState().session.sprint;
-  let applied = false;
-  if (sp.remainingMs != null) {
-    sp.remainingMs = Math.max(0, Number(sp.remainingMs) || 0) + clamped * 1000;
-    applied = true;
-  } else if ((sp.phase === 'sprint' || sp.phase === 'freeze' || sp.phase === 'between') && sp.endsAt) {
-    sp.endsAt = Number(sp.endsAt) + clamped * 1000;
-    applied = true;
+/**
+ * Pause the running countdown. Runs inside mutate() so the clock change serializes with
+ * every other state write, and reports whether it actually applied (lobby/review → 409).
+ */
+export async function pauseSprint() {
+  let out;
+  try {
+    out = await mutate((state) => {
+      const sp = state.session.sprint;
+      if (sp.remainingMs != null) return { ok: false, error: 'Sprint is already paused' };
+      if (sp.phase !== 'sprint' && sp.phase !== 'freeze' && sp.phase !== 'between') {
+        return { ok: false, error: `Nothing to pause in phase ${sp.phase}` };
+      }
+      if (!sp.endsAt) return { ok: false, error: 'Sprint has no running clock' };
+      const remaining = Math.max(0, Number(sp.endsAt) - Date.now());
+      sp.remainingMs = remaining;
+      sp.endsAt = null;
+      return { ok: true, phase: sp.phase, remainingMs: remaining };
+    });
+  } catch (err) {
+    return { ok: false, error: String(err && err.message ? err.message : err) };
   }
-  if (!applied) return;
-  invalidateSnapshot();
-  mutate(() => {}).catch(() => {});
-  toast(`⏱️ Added ${clamped}s`, 'info', { sound: 'extend' });
+  if (out.ok) toast('⏸️ Sprint paused', 'warn', { sound: 'pause' });
+  return out;
+}
+
+export async function resumeSprint() {
+  let out;
+  try {
+    out = await mutate((state) => {
+      const sp = state.session.sprint;
+      if (sp.remainingMs == null) return { ok: false, error: 'Sprint is not paused' };
+      const remaining = Math.max(0, Number(sp.remainingMs) || 0);
+      sp.remainingMs = null;
+      sp.endsAt = Date.now() + remaining;
+      return { ok: true, phase: sp.phase, endsAt: sp.endsAt };
+    });
+  } catch (err) {
+    return { ok: false, error: String(err && err.message ? err.message : err) };
+  }
+  if (out.ok) toast('▶️ Sprint resumed', 'info', { sound: 'resume' });
+  return out;
+}
+
+export async function extendSprint(sec) {
+  const add = Math.round(Number(sec));
+  if (!Number.isFinite(add) || add <= 0) return { ok: false, error: 'sec must be a positive number' };
+  const clamped = Math.min(3600, add);
+  let out;
+  try {
+    out = await mutate((state) => {
+      const sp = state.session.sprint;
+      if (sp.remainingMs != null) {
+        sp.remainingMs = Math.max(0, Number(sp.remainingMs) || 0) + clamped * 1000;
+        return { ok: true, phase: sp.phase, addedSec: clamped };
+      }
+      if ((sp.phase === 'sprint' || sp.phase === 'freeze' || sp.phase === 'between') && sp.endsAt) {
+        sp.endsAt = Number(sp.endsAt) + clamped * 1000;
+        return { ok: true, phase: sp.phase, addedSec: clamped };
+      }
+      return { ok: false, error: `Nothing to extend in phase ${sp.phase}` };
+    });
+  } catch (err) {
+    return { ok: false, error: String(err && err.message ? err.message : err) };
+  }
+  if (out.ok) toast(`⏱️ Added ${clamped}s`, 'info', { sound: 'extend' });
+  return out;
 }
 
 export async function endSprintNow() {

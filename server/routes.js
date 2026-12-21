@@ -158,6 +158,7 @@ async function handleBranchPush({ student, branch, sha }) {
     let enqueueMe = null;
     let taskId = null;
     let taskTitle = '';
+    let offSprint = false;
 
     await mutate((state) => {
       const task = state.tasks.find((t) => t.branch === branch);
@@ -195,8 +196,12 @@ async function handleBranchPush({ student, branch, sha }) {
           review: null,
         };
         task.submission = sub;
-        if (!transitionTask(task, 'rejected').ok) task.status = 'rejected';
+        // Keep the task `claimed`: outside a running sprint there is no freeze-end cleanup
+        // (lobby / between / review), so moving it to `rejected` would silently eat the
+        // student's only active-task slot until they notice and release it. The rejected
+        // submission is still recorded, and the next sprint's push overwrites it.
         addHistory(task, { event: 'rejected', text: `Push ${shortSha} rejected: sprint is not running` });
+        offSprint = true;
         addActivity(state, {
           type: 'reject',
           text: `🧊 ${st.name}'s push for "${task.title}" rejected — sprint not running`,
@@ -251,7 +256,7 @@ async function handleBranchPush({ student, branch, sha }) {
         const mq = await loadMod('./merge-queue.js');
         if (typeof mq.enqueue === 'function') mq.enqueue(enqueueMe);
       } catch {}
-    } else if (taskId && getState().tasks.find((t) => t.id === taskId)?.status === 'rejected') {
+    } else if (offSprint) {
       toast('🧊 Push rejected — sprint is not running', 'warn', { student: student.name, taskId });
     }
   } catch {}
@@ -1197,6 +1202,9 @@ export function createRoutes() {
         const task = state.tasks.find((t) => t.id === id);
         if (!task) return { status: 404, error: 'Task not found' };
         if (task.status === 'merged') return { status: 409, error: 'Merged tasks cannot be released' };
+        if (task.status === 'submitted' || task.status === 'gating') {
+          return { status: 409, error: 'Submission is being gated — wait for the verdict before releasing' };
+        }
         const moved = transitionTask(task, 'backlog', { event: 'released', text: 'Force-released by teacher' });
         if (!moved.ok) return { status: 409, error: `Task cannot be released (${moved.error})` };
         task.claimedBy = null;
@@ -1229,8 +1237,9 @@ export function createRoutes() {
     '/teacher/sprint/pause',
     h(async (req, res) => {
       if (!requireTeacher(req, res)) return;
-      pauseSprint();
-      return res.json({ ok: true });
+      const result = await pauseSprint();
+      if (!result.ok) return res.status(409).json({ ok: false, error: result.error || 'Cannot pause sprint' });
+      return res.json({ ok: true, paused: true, phase: result.phase, remainingMs: result.remainingMs });
     })
   );
 
@@ -1238,8 +1247,9 @@ export function createRoutes() {
     '/teacher/sprint/resume',
     h(async (req, res) => {
       if (!requireTeacher(req, res)) return;
-      resumeSprint();
-      return res.json({ ok: true });
+      const result = await resumeSprint();
+      if (!result.ok) return res.status(409).json({ ok: false, error: result.error || 'Sprint is not paused' });
+      return res.json({ ok: true, resumed: true, phase: result.phase, endsAt: result.endsAt });
     })
   );
 
@@ -1249,8 +1259,9 @@ export function createRoutes() {
       if (!requireTeacher(req, res)) return;
       const sec = Number(req.body && req.body.sec);
       if (!Number.isFinite(sec) || sec <= 0) return res.status(400).json({ error: 'sec must be a positive number' });
-      extendSprint(sec);
-      return res.json({ ok: true });
+      const result = await extendSprint(sec);
+      if (!result.ok) return res.status(409).json({ ok: false, error: result.error || 'Cannot extend sprint' });
+      return res.json({ ok: true, extended: true, addedSec: result.addedSec, phase: result.phase });
     })
   );
 
@@ -1493,6 +1504,15 @@ export function createRoutes() {
         if (!token) return { status: 404, error: 'Student not found' };
         const st = state.students[token];
         const now = Date.now();
+        const gatingTask = (state.tasks || []).find(
+          (t) => t && t.claimedBy === sid && ['submitted', 'gating'].includes(t.status)
+        );
+        if (gatingTask) {
+          return {
+            status: 409,
+            error: `Student has a submission in the gate (#${gatingTask.id} ${gatingTask.title}) — wait for the verdict before kicking`,
+          };
+        }
         for (const task of state.tasks) {
           if (task.claimedBy === sid && task.status !== 'merged') {
             if (!transitionTask(task, 'backlog').ok) {
@@ -1593,40 +1613,55 @@ export function createRoutes() {
   });
 
   // Final error handler — every failure becomes JSON (never crashes the server).
-  // eslint-disable-next-line no-unused-vars
-  router.use((err, req, res, next) => {
-    try {
-      const status = Number(err && (err.status || err.statusCode)) || 500;
-      const isParse = err && (err.type === 'entity.parse.failed' || err instanceof SyntaxError);
-      const isTooLarge = err && (err.type === 'entity.too.large' || status === 413);
-      const isCharset = err && (err.type === 'charset.unsupported' || err.type === 'encoding.unsupported');
-      let code = 500;
-      let message = String((err && err.message) || 'Internal server error').slice(0, 300);
-      if (isParse) {
-        code = 400;
-        message = 'Invalid JSON body';
-      } else if (isTooLarge) {
-        code = 413;
-        message = 'Request body too large (max 256KB)';
-      } else if (isCharset) {
-        code = 415;
-        message = 'Unsupported request encoding';
-      } else if (status >= 400 && status < 600) {
-        code = status;
-      }
-      if (!res.headersSent) {
-        res.status(code).json({ error: message });
-      } else {
-        try {
-          res.end();
-        } catch {}
-      }
-    } catch {
-      try {
-        if (!res.headersSent) res.status(500).end();
-      } catch {}
-    }
-  });
+  router.use(apiErrorHandler);
 
   return router;
+}
+
+/**
+ * Final API error handler (exported for tests). 4xx errors keep their message; 5xx errors
+ * are logged server-side and answered with a generic message so internal paths/stack
+ * details never leak to HTTP clients.
+ */
+export function apiErrorHandler(err, req, res, next) {
+  // eslint-disable-next-line no-unused-vars
+  void next;
+  try {
+    const status = Number(err && (err.status || err.statusCode)) || 500;
+    const isParse = err && (err.type === 'entity.parse.failed' || err instanceof SyntaxError);
+    const isTooLarge = err && (err.type === 'entity.too.large' || status === 413);
+    const isCharset = err && (err.type === 'charset.unsupported' || err.type === 'encoding.unsupported');
+    let code = 500;
+    let message = String((err && err.message) || 'Internal server error').slice(0, 300);
+    if (isParse) {
+      code = 400;
+      message = 'Invalid JSON body';
+    } else if (isTooLarge) {
+      code = 413;
+      message = 'Request body too large (max 256KB)';
+    } else if (isCharset) {
+      code = 415;
+      message = 'Unsupported request encoding';
+    } else if (status >= 400 && status < 600) {
+      code = status;
+    }
+    if (code >= 500) {
+      try {
+        const detail = err && (err.stack || err.message) ? String(err.stack || err.message) : String(err);
+        logEvent('error', `request_failed ${req && req.method} ${safePath(req && (req.originalUrl || req.url))} ${code}: ${detail.slice(0, 400)}`);
+      } catch {}
+      message = 'Internal server error';
+    }
+    if (!res.headersSent) {
+      res.status(code).json({ error: message });
+    } else {
+      try {
+        res.end();
+      } catch {}
+    }
+  } catch {
+    try {
+      if (!res.headersSent) res.status(500).end();
+    } catch {}
+  }
 }

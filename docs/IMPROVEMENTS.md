@@ -183,3 +183,16 @@ Generated after the first verified end-to-end run (claim → implement → submi
 - [x] 144. Prune stale `data/work/helper-*` / `seed-*` worktree dirs older than 1h on boot (crashed helper runs currently leak them); exported `pruneStaleWorkDirs()` + unit test. (done: server/state.js, test/wave4.test.mjs)
 - [x] 145. Tie-aware competition ranks: snapshot leaderboard rows carry `rank` (equal points+completed share a rank), `/api/leaderboard` and the dashboard use it instead of array index. (done: server/state.js, server/routes.js, web/app.js, test/wave4.test.mjs)
 - [x] 146. `vibe.mjs brief --json` emits the parsed TASK.md block as machine-readable JSON (task id, title, branch, allowed files, acceptance, workflow lines) for agents. (done: template/vibe.mjs, docs/QUICKSTART.md, test/wave4.test.mjs)
+
+## Wave 4 — Audit pass after #146 (147-156)
+
+- [x] 147. Teacher force-release (`POST /api/teacher/tasks/:id/release`) refuses while the task is `submitted`/`gating` (409) — releasing mid-gate could merge + deploy to main while the task state is reset to backlog. (done: server/routes.js, docs/API.md, test/wave5.test.mjs)
+- [x] 148. Teacher kick (`POST /api/teacher/students/:id/kick`) refuses while the student has a task `submitted`/`gating` (409 naming the task) — same gate-vs-state divergence as #147. (done: server/routes.js, docs/API.md, test/wave5.test.mjs)
+- [x] 149. Push outside a running sprint records the rejected submission but keeps the task `claimed` (no stuck `rejected` state in lobby/between/review where no freeze-end cleanup runs). (done: server/routes.js, test/wave5.test.mjs)
+- [x] 150. `POST /api/teacher/sprint/{pause,resume,extend}` run inside `mutate()` (serialized + persisted) and report truthfully: 409 + reason when nothing applies, `{paused,phase,remainingMs}` / `{resumed,phase,endsAt}` / `{extended,addedSec,phase}` on success. (done: server/sprints.js, server/routes.js, docs/API.md, test/wave5.test.mjs)
+- [x] 151. 5xx errors are answered with generic `Internal server error` and logged via `logEvent('error', 'request_failed …')` (no internal paths/messages leaked to HTTP clients); 4xx messages preserved. (done: server/routes.js `apiErrorHandler`, test/wave5.test.mjs)
+- [ ] 152. `OPTIONS` on a known API route answers `204` with the `Allow` header instead of `405` (the 405 `Allow` already advertises OPTIONS).
+- [ ] 153. `deploy.rollback()` runs the same dist health check as `deploy()` (index.html + manifest.js + feature files) before switching the pointer, and leaves the pointer untouched on failure.
+- [ ] 154. `.env.example` documents `VC_GATE_DEADLINE_MS`, `VC_GATE_MAX_ATTEMPTS`, `VC_GATE_RETRY_BASE_MS` and the `VIBECLASS_DATA_DIR` alias.
+- [ ] 155. `spawn-helper` keeps `helperLastRun` entries forever — prune entries older than the cooldown so long sessions don't retain every student id forever.
+- [ ] 156. Logger rotation: when `data/server.log` reaches the 5MB cap, rotate it to `server.log.1` and start a fresh file instead of silently dropping all further log lines.
