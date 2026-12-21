@@ -6,7 +6,17 @@ import path from 'node:path';
 import { CONFIG } from './config.js';
 
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
-let fileDisabled = false;
+let fileWarned = false;
+
+function warnFileError(err) {
+  if (fileWarned) return;
+  fileWarned = true;
+  try {
+    process.stderr.write(
+      `[logger] file logging failed (${String(err?.code || err?.message || err).slice(0, 120)}) — retrying on the next line\n`
+    );
+  } catch { /* ignore */ }
+}
 
 function logFilePath() {
   return path.join(CONFIG.dataDir, 'server.log');
@@ -41,7 +51,6 @@ export async function flushLogs() {
 }
 
 function appendLine(line) {
-  if (fileDisabled) return;
   try {
     const f = logFilePath();
     let size = 0;
@@ -59,11 +68,20 @@ function appendLine(line) {
         fs.renameSync(f, rotated);
       } catch { /* keep appending to the existing file */ }
     }
-    const p = fsp.appendFile(f, `${line}\n`, 'utf8').catch(() => {});
+    const p = fsp.appendFile(f, `${line}\n`, 'utf8').then(
+      () => {
+        fileWarned = false;
+      },
+      (err) => {
+        warnFileError(err);
+      }
+    );
     pendingWrites.add(p);
     p.finally(() => pendingWrites.delete(p));
-  } catch {
-    fileDisabled = true;
+  } catch (err) {
+    // A transient write error (e.g. a Windows file lock) must not silence file logging for the
+    // rest of the process: warn once on stderr and retry with the next line (item 166).
+    warnFileError(err);
   }
 }
 

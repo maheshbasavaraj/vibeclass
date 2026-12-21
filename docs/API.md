@@ -261,7 +261,7 @@ Errors: `403 You can only release your own task`, `409 Merged tasks cannot be re
 
 ### `POST /api/tasks/:id/spawn-helper`
 
-Ask the platform's AI helper to draft the task on your branch. Only your own task, only in phase `sprint`, status `claimed` or `rejected`; rate-limited to one call per student per 90 s. The helper commit is pushed and goes through the normal gate.
+Ask the platform's AI helper to draft the task on your branch. Only your own task, only in phase `sprint`, status `claimed` or `rejected`; rate-limited to one call per student per 90 s (the 90 s cooldown only applies after a successful draft — an error or validation response releases it immediately). The helper commit is pushed and goes through the normal gate.
 
 ```bash
 curl -s -X POST $BASE/api/tasks/3/spawn-helper -H "x-student-token: $TOKEN"
@@ -298,7 +298,7 @@ Every teacher endpoint below needs `-H "x-teacher-token: $TT"` (or `Authorizatio
 | `POST /api/teacher/sprint/extend` | `{ "sec": 60 }` | `{ ok:true, extended:true, addedSec, phase }` | Positive seconds; each call is clamped to at most 3600 s; `400 sec must be a positive number`; `409` when no clock is running (`lobby`/`review`). |
 | `POST /api/teacher/sprint/end` | — | `{ ok:true }` | Jumps straight to `freeze`. `409` when no sprint is running (naming the current phase). |
 | `POST /api/teacher/config` | `{ durationSec?, breakSec?, autoNext?, aiReview? }` | `{ ok:true, sprint:{durationSec, breakSec, autoNext, aiReview} }` | `durationSec` clamped to 10–7200, `breakSec` to 0–600 (`0` skips the break and, with `autoNext`, starts the next sprint immediately). |
-| `POST /api/teacher/review` | — | `{ summary }` | Runs the manager review now (also runs automatically in `review`). |
+| `POST /api/teacher/review` | — | `{ summary }` | Runs the manager review now (also runs automatically in `review`). `409` + `Retry-After` while a review is already running or for 30 s after one finished (repeated POSTs are refused; `POST /api/teacher/reset` clears the cooldown). |
 | `POST /api/teacher/rollback` | `{ "sha": "<deployed sha>" }` | `{ ok, … }` | Points `/live/` back at an earlier deployed build. |
 | `POST /api/teacher/reset` | — | `{ ok:true }` | Clears tasks/activity/points and returns to `lobby`; students are kept. |
 | `POST /api/teacher/students/:id/kick` | — | `{ ok:true, evicted }` | Removes a student, releases their unmerged task and closes their live WebSocket connections (`evicted` = sockets closed). `404 Student not found`. `409` while the student has a task in `submitted`/`gating` — wait for the gate verdict first. |

@@ -40,7 +40,7 @@ import {
   resumeSprint,
   extendSprint,
   endSprintNow,
-  runManagerReview,
+  triggerManagerReview,
   resetSession,
 } from './sprints.js';
 
@@ -766,6 +766,7 @@ export function createRoutes() {
       helperLastRun.set(student.id, now);
 
       let workDir = null;
+      let helperOk = false;
       try {
         const helper = await loadMod('./agents/helper-agent.js');
         if (typeof helper.draftFeature !== 'function') throw new Error('LLM_UNAVAILABLE');
@@ -901,6 +902,7 @@ export function createRoutes() {
           student: student.name,
           taskId: task.id,
         });
+        helperOk = true;
         return res.json({
           ok: true,
           files: fileList,
@@ -910,7 +912,6 @@ export function createRoutes() {
           source: (draft && draft.source) || 'llm',
         });
       } catch (err) {
-        helperLastRun.delete(student.id);
         const msg = String((err && err.message) || err);
         if (msg.includes('LLM_UNAVAILABLE')) {
           return res.status(503).json({
@@ -922,6 +923,9 @@ export function createRoutes() {
         }
         return res.status(500).json({ error: msg.slice(0, 300) || 'AI helper failed' });
       } finally {
+        // Release the 90s cooldown unless the helper actually delivered a draft: an error, a
+        // timeout or a 422/502 validation response must not lock the student out (item 163).
+        if (!helperOk) helperLastRun.delete(student.id);
         if (workDir) {
           try {
             await fsp.rm(workDir, { recursive: true, force: true });
@@ -1309,8 +1313,12 @@ export function createRoutes() {
     '/teacher/review',
     h(async (req, res) => {
       if (!requireTeacher(req, res)) return;
-      const summary = await runManagerReview();
-      return res.json({ summary });
+      const out = await triggerManagerReview();
+      if (!out.ok) {
+        res.setHeader('Retry-After', String(out.retryAfterSec || 1));
+        return res.status(409).json({ error: out.error, retryAfterSec: out.retryAfterSec });
+      }
+      return res.json({ summary: out.summary });
     })
   );
 

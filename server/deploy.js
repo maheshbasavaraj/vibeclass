@@ -306,7 +306,17 @@ export async function deploy(sha, worktreeDir) {
 
     return { ok: true, sha, distDir, error: null };
   } catch (e) {
-    try { if (fs.existsSync(distDir) && !fs.existsSync(path.join(distDir, 'index.html'))) fs.rmSync(distDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    // Remove a partially-copied deploy dir — even one that already has index.html — unless it
+    // is the current pointer target or referenced by history (item 164).
+    try {
+      if (fs.existsSync(distDir)) {
+        const cur = readPointer();
+        const stillReferenced =
+          (cur && cur.dir && path.resolve(String(cur.dir)) === path.resolve(distDir)) ||
+          listDeploys().some((h) => h && h.dir && path.resolve(String(h.dir)) === path.resolve(distDir));
+        if (!stillReferenced) fs.rmSync(distDir, { recursive: true, force: true });
+      }
+    } catch { /* ignore */ }
     return { ok: false, sha, distDir: null, error: String(e?.message || e) };
   }
 }

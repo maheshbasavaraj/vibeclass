@@ -6,9 +6,12 @@ let ticker = null;
 let transitioning = false;
 let sessionEpoch = 0;
 let reviewPromise = null;
+let lastReviewFinishedAt = 0;
 const managers = new Map();
 
 const FREEZE_GRACE_MS = 20000;
+// POST /api/teacher/review is refused while a review is this fresh (item 165).
+const REVIEW_COOLDOWN_MS = 30000;
 
 async function loadMod(name) {
   if (managers.has(name)) {
@@ -126,6 +129,29 @@ async function onSprintTimeUp() {
   }
 }
 
+/**
+ * Drain the gate queue with a bounded wait. `drained` is true only when drain() returned
+ * before the timeout AND no gate job is still in flight (item 162).
+ */
+export async function drainGateQueue(timeoutMs = 90000) {
+  let timedOut = false;
+  try {
+    const mq = await loadMod('./merge-queue.js');
+    if (typeof mq.drain === 'function') {
+      try {
+        await withTimeout(mq.drain(), timeoutMs, 'drain timeout');
+      } catch {
+        timedOut = true;
+      }
+    }
+    if (typeof mq.isGateBusy === 'function' && mq.isGateBusy()) return { drained: false, timedOut };
+    return { drained: !timedOut, timedOut };
+  } catch {
+    // Queue module unavailable / drain threw: we cannot prove the worktree is idle.
+    return { drained: false, timedOut };
+  }
+}
+
 async function runHealthAudit() {
   try {
     const sandbox = await loadMod('./sandbox.js');
@@ -166,10 +192,7 @@ async function onFreezeEnd() {
     broadcastState();
 
     // Drain the merge queue (bounded wait) before judging stragglers.
-    try {
-      const mq = await loadMod('./merge-queue.js');
-      if (typeof mq.drain === 'function') await withTimeout(mq.drain(), 90000, 'drain timeout');
-    } catch {}
+    const drainInfo = await drainGateQueue(90000);
     if (epoch !== sessionEpoch) return;
 
     // Reject stragglers still queued + release claimed-but-unsubmitted tasks.
@@ -216,8 +239,11 @@ async function onFreezeEnd() {
     });
     if (epoch !== sessionEpoch) return;
 
-    // Full test health audit on main.
-    const health = await runHealthAudit();
+    // Full test health audit on main — only when the gate queue is idle: the audit resets the
+    // shared queue worktree, which would stomp files under a gate job still running (item 162).
+    const health = drainInfo.drained
+      ? await runHealthAudit()
+      : { ok: null, skipped: true, reason: 'gate queue still busy — health audit skipped', at: Date.now() };
     if (epoch !== sessionEpoch) return;
     await mutate((state) => {
       if (state.session.sprint.phase !== 'review') return;
@@ -644,12 +670,37 @@ export async function runManagerReview() {
     return summary;
   })().finally(() => {
     reviewPromise = null;
+    lastReviewFinishedAt = Date.now();
   });
   return reviewPromise;
 }
 
+/** ms until a teacher-triggered review may run again (0 = ready) — item 165. */
+export function reviewCooldownRemainingMs(now = Date.now()) {
+  if (!lastReviewFinishedAt) return 0;
+  const left = REVIEW_COOLDOWN_MS - (now - lastReviewFinishedAt);
+  return left > 0 ? left : 0;
+}
+
+/**
+ * Teacher-triggered manager review with a short cooldown so repeated clicks / retried POSTs
+ * don't re-run the manager and append the same activity over and over (item 165).
+ * Returns { ok:true, summary } or { ok:false, error, retryAfterSec }.
+ */
+export async function triggerManagerReview(now = Date.now()) {
+  if (reviewPromise) return { ok: false, error: 'Manager review is already running', retryAfterSec: 1 };
+  const wait = reviewCooldownRemainingMs(now);
+  if (wait > 0) {
+    const retryAfterSec = Math.max(1, Math.ceil(wait / 1000));
+    return { ok: false, error: `Manager review just ran — try again in ${retryAfterSec}s`, retryAfterSec };
+  }
+  const summary = await runManagerReview();
+  return { ok: true, summary };
+}
+
 export async function resetSession() {
   sessionEpoch += 1;
+  lastReviewFinishedAt = 0;
   try {
     await mutate((state) => {
       state.tasks = [];

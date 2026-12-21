@@ -369,6 +369,14 @@ export function queueDepth() {
   return jobs.length;
 }
 
+/**
+ * True while a gate job is running or waiting. The shared queue worktree may be in use, so
+ * callers that reset it (e.g. the freeze-end health audit) must back off (item 162).
+ */
+export function isGateBusy() {
+  return !!(activePump || jobs.length > 0);
+}
+
 async function pump() {
   while (jobs.length) {
     const job = jobs[0];
