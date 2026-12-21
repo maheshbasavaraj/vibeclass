@@ -10,7 +10,7 @@
 //   node vibe.mjs history [--json]        your recent gate results + the active task timeline
 //   node vibe.mjs whoami [--json]         show your student id, points and active task
 //   node vibe.mjs release [--task <id>]   give your claimed task back to the backlog
-//   node vibe.mjs brief                   print TASK.md
+//   node vibe.mjs brief [--json]          print TASK.md (or its parsed fields as JSON)
 //   node vibe.mjs help [command]          show help (or help for one command)
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
@@ -1089,9 +1089,91 @@ async function cmdRelease(args = []) {
   log(c.dim('  TASK.md is now stale — run `node vibe.mjs start --task <id>` to claim another task.'));
 }
 
-function cmdBrief() {
+function cmdBrief(args = []) {
   if (!existsSync(TASK_FILE)) die('no TASK.md yet', 'Run `node vibe.mjs start --task <id>` first.');
-  log(readFileSync(TASK_FILE, 'utf8'));
+  const md = readFileSync(TASK_FILE, 'utf8');
+  if (args.includes('--json')) {
+    log(JSON.stringify(parseTaskMd(md), null, 2));
+    return;
+  }
+  log(md);
+}
+
+/**
+ * Parse the TASK.md written by `vibe.mjs start` (renderTaskMd) back into structured data
+ * for agents: id, title, points, difficulty, branch, description, acceptance,
+ * allowedFiles, protectedFiles and workflow lines. Pure + exported for tests.
+ */
+export function parseTaskMd(md = '') {
+  const lines = String(md || '').replace(/\r\n/g, '\n').split('\n');
+  const out = {
+    id: null,
+    title: '',
+    points: null,
+    difficulty: null,
+    branch: null,
+    description: '',
+    acceptance: [],
+    allowedFiles: [],
+    protectedFiles: [],
+    workflow: [],
+  };
+  const h1 = /^# Task #(\d+)\s+[—-]\s*(.*)$/.exec(lines[0] || '');
+  if (h1) {
+    out.id = Number(h1[1]);
+    out.title = h1[2].trim();
+  } else {
+    const t = /^#\s+(.*)$/.exec(lines[0] || '');
+    if (t) out.title = t[1].trim();
+  }
+
+  // Meta blockquote: `> 5 pts · difficulty: easy · branch: `task-12-slug``
+  const metaLine = lines.find((l) => /^>\s/.test(l));
+  if (metaLine) {
+    for (const part of metaLine.replace(/^>\s*/, '').split('·').map((s) => s.trim()).filter(Boolean)) {
+      let m;
+      if ((m = /^(\d+)\s*pts?$/i.exec(part))) out.points = Number(m[1]);
+      else if ((m = /^difficulty:\s*([a-z]+)$/i.exec(part))) out.difficulty = m[1].toLowerCase();
+      else if ((m = /^branch:\s*`?([^`\s]+)`?$/i.exec(part))) out.branch = m[1];
+    }
+  }
+
+  // Split on `## Heading` into lower-cased sections.
+  const sections = {};
+  let cur = null;
+  for (const line of lines.slice(1)) {
+    const hm = /^##\s+(.*?)\s*$/.exec(line);
+    if (hm) {
+      cur = hm[1].toLowerCase();
+      sections[cur] = [];
+      continue;
+    }
+    if (cur) sections[cur].push(line);
+  }
+  const section = (prefix) => {
+    for (const [k, v] of Object.entries(sections)) if (k.startsWith(prefix)) return v;
+    return [];
+  };
+  const bullets = (prefix) =>
+    section(prefix)
+      .map((l) => /^- `(.+)`\s*$/.exec(l.trim()))
+      .filter(Boolean)
+      .map((m) => m[1].trim());
+
+  out.description = section('what to build').join('\n').trim();
+  if (out.description === '(no description)') out.description = '';
+  out.acceptance = section('acceptance')
+    .map((l) => /^- \[[ xX]\]\s*(.+)$/.exec(l.trim()))
+    .filter(Boolean)
+    .map((m) => m[1].trim())
+    .filter(Boolean);
+  out.allowedFiles = bullets('allowed files');
+  out.protectedFiles = bullets('never edit');
+  out.workflow = section('workflow')
+    .map((l) => /^\d+\.\s+(.+)$/.exec(l.trim()))
+    .filter(Boolean)
+    .map((m) => m[1].trim());
+  return out;
 }
 
 /** Every command the CLI accepts (in help order). Exported so tests/docs can check coverage. */
@@ -1105,7 +1187,7 @@ const COMMAND_SUMMARY = {
   history: 'Show your recent gate results (latest attempt per task) and the active task timeline.',
   whoami: 'Show your student id, name, points, merged count and active task.',
   release: 'Give your claimed task back to the backlog (defaults to your current task).',
-  brief: 'Print TASK.md.',
+  brief: 'Print TASK.md, or parse it into JSON with --json.',
   help: 'Show this help, or `help <command>` for one command.',
 };
 
@@ -1198,9 +1280,12 @@ Options
   --json        machine-readable: { ok, taskId, released, status, base }
 
 Submissions that are gating or already merged cannot be released.`,
-  brief: `node vibe.mjs brief
+  brief: `node vibe.mjs brief [--json]
 
-Prints TASK.md (written by \`node vibe.mjs start\`).`,
+Prints TASK.md (written by \`node vibe.mjs start\`).
+With --json: prints the parsed task as one JSON object for agents —
+  { id, title, points, difficulty, branch, description,
+    acceptance: [...], allowedFiles: [...], protectedFiles: [...], workflow: [...] }`,
   help: `node vibe.mjs help [command]
 
 Without arguments: the command list and a typical flow.
@@ -1222,7 +1307,7 @@ export function renderHelp(topic = null) {
       history: 'history [--limit <n>] [--json]',
       whoami: 'whoami [--json]',
       release: 'release [--task <id>] [--json]',
-      brief: 'brief',
+      brief: 'brief [--json]',
       help: 'help [command]',
     }[name];
     return `  ${c.cyan(usage.padEnd(52))} ${COMMAND_SUMMARY[name]}`;
@@ -1279,7 +1364,7 @@ async function main() {
     case 'history': return withJsonErrors(rest.includes('--json'), () => cmdHistory(rest));
     case 'whoami': return cmdWhoami(rest);
     case 'release': return withJsonErrors(rest.includes('--json'), () => cmdRelease(rest));
-    case 'brief': return cmdBrief();
+    case 'brief': return cmdBrief(rest);
     case 'help': case '--help': case '-h': case undefined: return cmdHelp(rest);
     default:
       console.error(c.red(`✖ unknown command "${cmd}"`));

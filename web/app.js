@@ -102,7 +102,7 @@ const IDS = [
   'cfg-duration', 'cfg-duration-apply', 'cfg-ai', 'cfg-autonext',
   'act-start', 'act-pause', 'act-resume', 'act-extend', 'act-end', 'act-review', 'act-rollback', 'act-reset',
   'sprint-note', 'repo-url', 'copy-repo-url', 'repo-note', 'teacher-students',
-  'board-count', 'board-hint', 'board-cols',
+  'board-count', 'board-hint', 'board-cols', 'board-filter', 'board-filter-clear',
   'live-badge', 'live-sha', 'live-time', 'live-open', 'preview-frame', 'preview-empty', 'live-frame',
   'preview-flash', 'health-badge', 'health-grid', 'health-audit',
   'history-count', 'history-hint', 'deploy-list', 'deploy-empty',
@@ -228,6 +228,7 @@ let reconnectTimer = null;
 let reconnectAttempt = 0;
 
 let lastBoardSig = '';
+let boardFilter = ''; // live task-board text filter (title / owner / status), kept across re-renders
 let lastStuSig = '';
 let lastLiveSha = '';
 let liveInitialized = false;
@@ -1154,7 +1155,27 @@ function boardSig() {
     const subSig = sub ? `${sub.verdict}:${sub.reason || ''}:${sub.attempt || 0}:${sub.sha || ''}:${checks}:${issues}:${reviewSum}` : '';
     return [x.id, x.status, x.claimedBy || '', x.claimedAt || '', x.points, x.difficulty, x.title, x.branch, Array.isArray(x.allowedFiles) ? x.allowedFiles.length : 0, subSig, x.mergedSha || ''].join('~');
   });
-  return [sp.phase || '', me && me.id ? me.id : '', teacherToken ? 'T' : '', t.join('|')].join('||');
+  return [sp.phase || '', me && me.id ? me.id : '', teacherToken ? 'T' : '', boardFilter.trim().toLowerCase(), t.join('|')].join('||');
+}
+
+/** True when every whitespace-separated token matches the task's id, title, owner or status (item 143). */
+function taskMatchesFilter(task, query) {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return true;
+  const owner = task.claimedBy ? findStudent(task.claimedBy) : null;
+  const status = STATUS_META[task.status] ? task.status : 'backlog';
+  const meta = STATUS_META[status] || { label: status };
+  const hay = [
+    `#${task.id}`,
+    String(task.id),
+    task.title || '',
+    task.branch || '',
+    status,
+    meta.label || '',
+    task.claimedBy || '',
+    owner && owner.name ? owner.name : '',
+  ].join(' ').toLowerCase();
+  return q.split(/\s+/).every((tok) => hay.includes(tok));
 }
 
 function updateBoardHeader() {
@@ -1163,7 +1184,13 @@ function updateBoardHeader() {
   const phase = sp.phase || 'lobby';
   const open = tasks.filter((t) => t.status === 'backlog').length;
   const merged = tasks.filter((t) => t.status === 'merged').length;
-  if (dom.boardCount) dom.boardCount.textContent = `${tasks.length} task${tasks.length === 1 ? '' : 's'}`;
+  const filter = boardFilter.trim();
+  const shown = filter ? tasks.filter((t) => taskMatchesFilter(t, filter)).length : tasks.length;
+  if (dom.boardCount) {
+    dom.boardCount.textContent = filter
+      ? `${shown} of ${tasks.length} task${tasks.length === 1 ? '' : 's'}`
+      : `${tasks.length} task${tasks.length === 1 ? '' : 's'}`;
+  }
   const hints = {
     sprint: `Claim one → build → push. ${open} open · ${merged} shipped`,
     freeze: `Claims locked — gate draining. ${open} open · ${merged} shipped`,
@@ -1191,6 +1218,10 @@ function renderBoard() {
   const phase = sp.phase || 'lobby';
   updateBoardHeader();
 
+  const filter = boardFilter.trim();
+  const visible = filter ? tasks.filter((t) => taskMatchesFilter(t, filter)) : tasks;
+  dom.boardCols.classList.toggle('is-filtered', !!filter);
+
   if (!tasks.length) {
     dom.boardCols.replaceChildren(h('div', { class: 'board-empty' },
       h('div', { class: 'board-empty-icon', text: '🗺️' }),
@@ -1205,10 +1236,22 @@ function renderBoard() {
     return;
   }
 
+  if (!visible.length) {
+    dom.boardCols.replaceChildren(h('div', { class: 'board-empty' },
+      h('div', { class: 'board-empty-icon', text: '🔎' }),
+      h('div', { class: 'board-empty-title', text: `No tasks match “${filter}”` }),
+      h('div', { class: 'board-empty-sub', text: 'Search matches a task title, owner name, status or #id. Try a shorter word, or clear the filter.' }),
+      h('button', { class: 'btn sm', type: 'button', onclick: clearBoardFilter, text: 'Clear filter' })
+    ));
+    return;
+  }
+
   const active = myActiveTask(tasks);
   const cols = [];
   for (const col of COLUMNS) {
-    const list = tasks.filter(col.match).sort(col.sort);
+    const list = visible.filter(col.match).sort(col.sort);
+    // While filtering, empty columns are dropped to reclaim vertical space (item 143).
+    if (filter && !list.length) continue;
     cols.push(h('div', { class: `board-col col-${col.key}`, dataset: { col: col.key } },
       h('div', { class: 'col-head' },
         h('span', { class: 'col-icon', text: col.icon, 'aria-hidden': 'true' }),
@@ -1221,6 +1264,15 @@ function renderBoard() {
     ));
   }
   dom.boardCols.replaceChildren(...cols);
+}
+
+/** Reset the task-board filter and re-render without touching the input's own DOM node. */
+function clearBoardFilter() {
+  boardFilter = '';
+  if (dom.boardFilter) dom.boardFilter.value = '';
+  if (dom.boardFilterClear) dom.boardFilterClear.hidden = true;
+  if (dom.boardFilter) dom.boardFilter.focus();
+  if (state) renderBoard();
 }
 
 function taskCard(task, myActive, phase) {
@@ -1391,12 +1443,21 @@ function deriveLeaderboard() {
   for (const t of state.tasks || []) {
     if (t && t.claimedBy && ACTIVE_STATUSES.includes(t.status)) activeBy.set(t.claimedBy, t);
   }
-  return students
-    .sort((a, b) => (Number(b.points) || 0) - (Number(a.points) || 0) || (Number(b.completed) || 0) - (Number(a.completed) || 0) || String(a.name || '').localeCompare(String(b.name || '')))
-    .map((s) => {
-      const t = activeBy.get(s.id) || null;
-      return { id: s.id, name: s.name, color: s.color, points: Number(s.points) || 0, completed: Number(s.completed) || 0, taskId: t ? t.id : null, taskTitle: t ? t.title : null };
-    });
+  const rows = students
+    .sort((a, b) => (Number(b.points) || 0) - (Number(a.points) || 0) || (Number(b.completed) || 0) - (Number(a.completed) || 0) || String(a.name || '').localeCompare(String(b.name || '')));
+  // Tie-aware competition ranking: equal points AND equal completed share a rank (item 145).
+  let prevKey = null;
+  let prevRank = 0;
+  return rows.map((s, i) => {
+    const t = activeBy.get(s.id) || null;
+    const points = Number(s.points) || 0;
+    const completed = Number(s.completed) || 0;
+    const key = `${points}:${completed}`;
+    const rank = key === prevKey ? prevRank : i + 1;
+    prevKey = key;
+    prevRank = rank;
+    return { rank, id: s.id, name: s.name, color: s.color, points, completed, taskId: t ? t.id : null, taskTitle: t ? t.title : null };
+  });
 }
 
 function renderLeaderboard() {
@@ -1416,7 +1477,7 @@ function renderLeaderboard() {
   if (dom.leaderCount) dom.leaderCount.textContent = `${list.length} builder${list.length === 1 ? '' : 's'}`;
 
   const rows = list.map((s, i) => {
-    const rank = i + 1;
+    const rank = Number.isFinite(Number(s.rank)) && Number(s.rank) > 0 ? Number(s.rank) : i + 1;
     const isMe = !!(me && me.id && s.id === me.id);
     const medal = rank === 1 ? '🥇' : rank === 2 ? '🥈' : rank === 3 ? '🥉' : String(rank);
     const taskLine = s.taskTitle ? `#${s.taskId || '?'} ${s.taskTitle}` : (Number(s.completed) ? `${Number(s.completed) || 0} shipped` : 'ready for a task');
@@ -2405,6 +2466,22 @@ async function verifyMe() {
 // ---------------------------------------------------------------------------
 
 function wireEvents() {
+  // Task-board filter (item 143): only the board columns re-render, so typing is never stomped.
+  if (dom.boardFilter) {
+    dom.boardFilter.addEventListener('input', () => {
+      boardFilter = dom.boardFilter.value || '';
+      if (dom.boardFilterClear) dom.boardFilterClear.hidden = !boardFilter.trim();
+      if (state) renderBoard();
+    });
+    dom.boardFilter.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && boardFilter) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        clearBoardFilter();
+      }
+    });
+  }
+  if (dom.boardFilterClear) dom.boardFilterClear.addEventListener('click', clearBoardFilter);
   dom.joinForm.addEventListener('submit', doJoin);
   dom.joinName.addEventListener('input', () => { if (!dom.joinError.hidden) setJoinError(''); });
   dom.spectateBtn.addEventListener('click', doSpectate);

@@ -162,6 +162,10 @@
         <div class="panel-head">
           <h2 class="panel-title">Task Board</h2>
           <span class="panel-count" id="board-count">0 tasks</span>
+          <div class="board-filter-wrap">
+            <input id="board-filter" class="input board-filter" type="search" placeholder="Filter title, owner, status…" aria-label="Filter tasks by title, owner or status" autocomplete="off" spellcheck="false" />
+            <button type="button" class="btn sm board-filter-clear" id="board-filter-clear" hidden aria-label="Clear task filter" title="Clear filter">✕</button>
+          </div>
           <span class="panel-hint" id="board-hint"></span>
         </div>
         <div class="board-cols" id="board-cols"></div>

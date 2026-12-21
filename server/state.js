@@ -377,11 +377,53 @@ async function readStateFile(file) {
   }
 }
 
+/** Worktree dirs created per helper run / repo seed, e.g. helper-3-<ts>-<hex> or seed-<pid>-<hex>. */
+const WORK_TMP_RE = /^(?:helper|seed)-/;
+
+/**
+ * Delete stale helper-* / seed-* worktree directories left behind by crashed runs.
+ * Only directories matching WORK_TMP_RE whose mtime is older than maxAgeMs are removed.
+ * Never throws — a locked/vanished dir is simply left for the next boot.
+ */
+export async function pruneStaleWorkDirs({ dir = CONFIG.workDir, maxAgeMs = 60 * 60 * 1000, now = Date.now() } = {}) {
+  const removed = [];
+  let kept = 0;
+  let entries;
+  try {
+    entries = await fsp.readdir(dir, { withFileTypes: true });
+  } catch {
+    return { removed, kept, scanned: 0 };
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !WORK_TMP_RE.test(entry.name)) continue;
+    const full = path.join(dir, entry.name);
+    try {
+      const st = await fsp.stat(full);
+      if (now - st.mtimeMs > maxAgeMs) {
+        await fsp.rm(full, { recursive: true, force: true });
+        removed.push(entry.name);
+      } else {
+        kept += 1;
+      }
+    } catch {
+      // Raced with another cleanup or the dir is locked (e.g. git on Windows) — retry next boot.
+    }
+  }
+  return { removed, kept, scanned: entries.length };
+}
+
 export async function initStore() {
   await fsp.mkdir(CONFIG.dataDir, { recursive: true });
   await fsp.mkdir(path.join(CONFIG.dataDir, 'git'), { recursive: true });
   await fsp.mkdir(CONFIG.liveRoot, { recursive: true });
   await fsp.mkdir(CONFIG.workDir, { recursive: true });
+  // Reclaim disk from helper-* / seed-* worktrees leaked by crashed runs (item 144).
+  try {
+    const pruned = await pruneStaleWorkDirs();
+    if (pruned.removed.length) {
+      try { console.warn(`[state] pruned ${pruned.removed.length} stale work dir(s): ${pruned.removed.join(', ')}`); } catch {}
+    }
+  } catch {}
 
   let loaded = null;
   let recoveredFromBackup = false;
@@ -852,6 +894,10 @@ function buildSnapshotBase(st) {
       };
     });
 
+  // Tie-aware competition ranking (item 145): equal points AND equal completed share a rank
+  // (1, 1, 3, …). Name order still breaks ties for display order only.
+  let prevRankKey = null;
+  let prevRank = 0;
   const leaderboard = students
     .slice()
     .sort(
@@ -860,9 +906,14 @@ function buildSnapshotBase(st) {
         b.completed - a.completed ||
         String(a.name).localeCompare(String(b.name))
     )
-    .map((s) => {
+    .map((s, i) => {
       const t = activeByStudent.get(s.id) || null;
+      const rankKey = `${s.points}:${s.completed}`;
+      const rank = rankKey === prevRankKey ? prevRank : i + 1;
+      prevRankKey = rankKey;
+      prevRank = rank;
       return {
+        rank,
         id: s.id,
         name: s.name,
         color: s.color,

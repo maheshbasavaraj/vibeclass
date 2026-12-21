@@ -130,7 +130,7 @@ curl -s "$BASE/api/tasks?status=claimed&owner=Asha"
 
 ### `GET /api/leaderboard`
 
-Students sorted by points, then merged count, with 1-based `rank`. No auth.
+Students sorted by points, then merged count, with 1-based `rank`. Ties share a rank: students with equal `points` **and** equal `completed` get the same `rank` (competition ranking, e.g. `1, 1, 3`), and the snapshot's `leaderboard[]` carries `rank` too. No auth.
 
 ```bash
 curl -s $BASE/api/leaderboard

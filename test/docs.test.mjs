@@ -9,6 +9,27 @@ import { COMMAND_NAMES, HELP_TOPICS, renderHelp } from '../template/vibe.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const quickstart = fs.readFileSync(path.resolve(here, '..', 'docs', 'QUICKSTART.md'), 'utf8');
+const apiDoc = fs.readFileSync(path.resolve(here, '..', 'docs', 'API.md'), 'utf8');
+const routesSrc = fs.readFileSync(path.resolve(here, '..', 'server', 'routes.js'), 'utf8');
+
+/** Parse the API_ROUTE_TABLE literal out of server/routes.js (no import side effects). */
+function routeTable() {
+  const block = /const API_ROUTE_TABLE = \[([\s\S]*?)\];/.exec(routesSrc);
+  assert.ok(block, 'API_ROUTE_TABLE not found in server/routes.js');
+  const rows = [...block[1].matchAll(/\['(GET|POST|DELETE|PUT|PATCH)',\s*'([^']+)'\]/g)].map((m) => [m[1], m[2]]);
+  assert.ok(rows.length >= 25, `expected a populated API_ROUTE_TABLE, got ${rows.length} rows`);
+  return rows;
+}
+
+test('docs/API.md documents every route in API_ROUTE_TABLE', () => {
+  const missing = [];
+  for (const [method, pattern] of routeTable()) {
+    // Docs spell params literally, e.g. `GET /api/students/:id`.
+    const rx = new RegExp('`' + method + ' /api' + pattern + '`');
+    if (!rx.test(apiDoc)) missing.push(`${method} /api${pattern}`);
+  }
+  assert.deepEqual(missing, [], `docs/API.md is missing: ${missing.join(', ')}`);
+});
 
 test('docs/QUICKSTART.md documents every vibe.mjs command and its flags', () => {
   assert.ok(quickstart.length > 1000, 'QUICKSTART.md looks truncated');

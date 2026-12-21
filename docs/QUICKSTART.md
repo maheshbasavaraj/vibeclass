@@ -126,7 +126,7 @@ Useful at any time:
 node vibe.mjs tasks [--all] [--json]  # task board: backlog + your task (phase printed first)
 node vibe.mjs history [--limit N]     # latest gate result per task, newest first (+ --json)
 node vibe.mjs whoami [--json]         # your id, name, points, merged count, active task
-node vibe.mjs brief                   # print TASK.md
+node vibe.mjs brief [--json]         # print TASK.md, or its parsed fields as JSON for agents
 node vibe.mjs release [--json]        # give your claimed task back to the backlog (not while gating)
 node vibe.mjs help                    # every command; `node vibe.mjs help submit` for one command
 ```

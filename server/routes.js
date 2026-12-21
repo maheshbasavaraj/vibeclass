@@ -460,7 +460,10 @@ export function createRoutes() {
     '/leaderboard',
     h(async (req, res) => {
       const snap = publicSnapshot();
-      const leaderboard = (snap.leaderboard || []).map((row, i) => ({ rank: i + 1, ...row }));
+      const leaderboard = (snap.leaderboard || []).map((row, i) => ({
+        ...row,
+        rank: Number.isFinite(Number(row.rank)) && Number(row.rank) > 0 ? Number(row.rank) : i + 1,
+      }));
       res.json({ leaderboard, updatedAt: snap.serverNow });
     })
   );
@@ -476,7 +479,9 @@ export function createRoutes() {
       const entry = (snap.students || []).find((s) => s.id === sid);
       if (!entry) return res.status(404).json({ error: 'Student not found' });
       const raw = Object.values(st.students || {}).find((s) => s && s.id === sid) || null;
-      const rank = (snap.leaderboard || []).findIndex((r) => r.id === sid) + 1;
+      const lbIdx = (snap.leaderboard || []).findIndex((r) => r.id === sid);
+      const lbRow = lbIdx >= 0 ? snap.leaderboard[lbIdx] : null;
+      const rank = lbRow && Number.isFinite(Number(lbRow.rank)) && Number(lbRow.rank) > 0 ? Number(lbRow.rank) : lbIdx + 1;
 
       const active = (snap.tasks || []).find(
         (t) => t && t.claimedBy === sid && ['claimed', 'submitted', 'gating', 'rejected'].includes(t.status)
