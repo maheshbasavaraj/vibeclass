@@ -15,8 +15,8 @@
   --line: rgba(255, 140, 46, 0.26);
   --line-2: rgba(255, 160, 70, 0.50);
   --text: #fff6ec;
-  --muted: #ecc49b;
-  --dim: #c69a73;
+  --muted: #f7d3ad;
+  --dim: #d9ad85;
   --accent: #ff7a1a;
   --accent-2: #ffc233;
   --accent-3: #ff3d6e;
@@ -351,7 +351,7 @@ body.ws-down .cockpit {
 
 .ring-bg {
   fill: none;
-  stroke: rgba(255, 150, 60, 0.30);
+  stroke: rgba(255, 140, 40, 0.42);
   stroke-width: 8;
 }
 
