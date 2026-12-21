@@ -32,7 +32,7 @@ import {
 } from './auth.js';
 import { handleGit, setSubmissionHandler, notifyBranchPush } from './git-server.js';
 import { createStaticMiddleware } from './gate/static.js';
-import { takeToken } from './ratelimit.js';
+import { takeToken, pruneExpired } from './ratelimit.js';
 import { logRequest, safePath, logEvent } from './logger.js';
 import {
   startSprint,
@@ -756,6 +756,8 @@ export function createRoutes() {
         return res.status(409).json({ error: `AI helper needs a claimed or rejected task (status: ${task.status})` });
       }
       const now = Date.now();
+      // Prune expired cooldown entries so long sessions don't retain every student id forever (item 155).
+      pruneExpired(helperLastRun, now, 90000);
       const last = helperLastRun.get(student.id) || 0;
       if (now - last < 90000) {
         const wait = Math.ceil((90000 - (now - last)) / 1000);
@@ -1546,6 +1548,8 @@ export function createRoutes() {
     if (allowed.size) {
       const allowHeader = [...allowed, 'OPTIONS'].join(', ');
       try { res.set('Allow', allowHeader); } catch {}
+      // CORS-style preflight on a known route: answer 204 with the Allow header (item 152).
+      if (String(req.method || '').toUpperCase() === 'OPTIONS') return res.status(204).end();
       return res.status(405).json({ error: `Method ${String(req.method || '').toUpperCase()} not allowed for ${safePath(req.originalUrl || p)}` });
     }
     return res.status(404).json({ error: 'Not found' });

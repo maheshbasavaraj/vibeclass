@@ -1,17 +1,17 @@
 /* VibeClass base styles — dark, electric, playful. No external fonts or images. */
 :root {
-  --bg: #070713;
-  --bg-2: #0d0d24;
-  --card: rgba(20, 20, 48, 0.72);
-  --card-edge: rgba(124, 108, 255, 0.28);
-  --ink: #eef0ff;
-  --muted: #9aa0c8;
-  --violet: #7c6cff;
-  --cyan: #22d3ee;
-  --pink: #ff4bd8;
-  --lime: #a3ff5c;
-  --amber: #ffb020;
-  --red: #ff5670;
+  --bg: #1a0b04;
+  --bg-2: #2e1408;
+  --card: rgba(82, 36, 12, 0.72);
+  --card-edge: rgba(255, 140, 46, 0.42);
+  --ink: #fff6ec;
+  --muted: #ecc49b;
+  --violet: #ff7a1a;
+  --cyan: #ffc233;
+  --pink: #ff3d6e;
+  --lime: #5ef08a;
+  --amber: #ffa726;
+  --red: #ff5566;
   --radius: 20px;
   --shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
   --font: ui-rounded, "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
@@ -27,9 +27,9 @@ body {
   font-family: var(--font);
   color: var(--ink);
   background:
-    radial-gradient(1100px 600px at 12% -10%, rgba(124, 108, 255, 0.28), transparent 60%),
-    radial-gradient(900px 600px at 100% 0%, rgba(34, 211, 238, 0.18), transparent 55%),
-    radial-gradient(800px 700px at 50% 120%, rgba(255, 75, 216, 0.16), transparent 60%),
+    radial-gradient(1100px 600px at 12% -10%, rgba(255, 122, 26, 0.34), transparent 60%),
+    radial-gradient(900px 600px at 100% 0%, rgba(255, 194, 51, 0.22), transparent 55%),
+    radial-gradient(800px 700px at 50% 120%, rgba(255, 61, 110, 0.16), transparent 60%),
     linear-gradient(180deg, var(--bg-2), var(--bg) 55%);
   background-attachment: fixed;
   -webkit-font-smoothing: antialiased;
@@ -60,7 +60,7 @@ body {
   padding: 22px 26px;
   border-radius: var(--radius);
   border: 1px solid var(--card-edge);
-  background: linear-gradient(135deg, rgba(124, 108, 255, 0.20), rgba(34, 211, 238, 0.08) 55%, rgba(255, 75, 216, 0.14));
+  background: linear-gradient(135deg, rgba(255, 211, 108, 0.20), rgba(246, 180, 26, 0.08) 55%, rgba(255, 99, 75, 0.14));
   box-shadow: var(--shadow);
   position: relative;
   overflow: hidden;
@@ -81,7 +81,7 @@ body {
   border-radius: 14px;
   font-size: 1.45rem;
   background: linear-gradient(135deg, var(--violet), var(--pink));
-  box-shadow: 0 0 26px rgba(124, 108, 255, 0.65);
+  box-shadow: 0 0 26px rgba(255, 211, 108, 0.65);
 }
 .vc-title {
   margin: 0;
@@ -106,7 +106,7 @@ body {
   font-size: clamp(1.6rem, 3vw, 2.2rem);
   font-weight: 700;
   color: var(--cyan);
-  text-shadow: 0 0 22px rgba(34, 211, 238, 0.55);
+  text-shadow: 0 0 22px rgba(246, 180, 26, 0.55);
   line-height: 1.05;
 }
 .vc-clock-zone { font-size: 0.78rem; color: var(--muted); letter-spacing: 0.10em; text-transform: uppercase; }
@@ -133,8 +133,8 @@ body {
 }
 .feature:hover {
   transform: translateY(-3px);
-  border-color: rgba(124, 108, 255, 0.65);
-  box-shadow: 0 22px 55px rgba(124, 108, 255, 0.22);
+  border-color: rgba(255, 211, 108, 0.65);
+  box-shadow: 0 22px 55px rgba(255, 211, 108, 0.22);
 }
 .feature::before {
   content: "";
@@ -160,7 +160,7 @@ body {
 /* Error boundary card */
 .feature-error {
   border-color: rgba(255, 86, 112, 0.55);
-  background: linear-gradient(160deg, rgba(255, 86, 112, 0.14), rgba(20, 20, 48, 0.85));
+  background: linear-gradient(160deg, rgba(255, 86, 112, 0.14), rgba(46, 32, 22, 0.85));
 }
 .feature-error::before { background: linear-gradient(90deg, var(--red), var(--amber)); }
 .feature-error .feature-title::before { background: var(--red); box-shadow: 0 0 12px var(--red); }
@@ -181,12 +181,12 @@ body {
   padding: 11px 20px;
   border-radius: 999px;
   border: 1px solid transparent;
-  color: #0a0a1c;
+  color: #1a120c;
   background: linear-gradient(135deg, var(--cyan), var(--violet) 60%, var(--pink));
-  box-shadow: 0 8px 24px rgba(124, 108, 255, 0.40);
+  box-shadow: 0 8px 24px rgba(255, 211, 108, 0.40);
   transition: transform 0.12s ease, box-shadow 0.12s ease, filter 0.12s ease;
 }
-.btn:hover { transform: translateY(-2px); filter: brightness(1.08); box-shadow: 0 12px 30px rgba(255, 75, 216, 0.42); }
+.btn:hover { transform: translateY(-2px); filter: brightness(1.08); box-shadow: 0 12px 30px rgba(255, 99, 75, 0.42); }
 .btn:active { transform: translateY(1px) scale(0.98); }
 .btn:focus-visible { outline: 3px solid var(--cyan); outline-offset: 3px; }
 
@@ -194,7 +194,7 @@ body {
 .vc-footer {
   margin-top: 34px;
   padding-top: 18px;
-  border-top: 1px solid rgba(124, 108, 255, 0.18);
+  border-top: 1px solid rgba(255, 211, 108, 0.18);
   display: flex; align-items: center; justify-content: space-between;
   gap: 12px;
   color: var(--muted);

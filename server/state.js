@@ -221,7 +221,7 @@ function sanitizeState(st) {
       continue;
     }
     s.name = clampStr(s.name, 40, 'Student').trim() || 'Student';
-    s.color = validColors.test(String(s.color || '')) ? String(s.color) : '#22d3ee';
+    s.color = validColors.test(String(s.color || '')) ? String(s.color) : '#ff7a1a';
     s.joinedAt = clampInt(s.joinedAt, 0, 4102444800000, 0);
     s.points = clampInt(s.points, 0, MAX_POINTS, 0);
     s.completed = clampInt(s.completed, 0, 100000, 0);
@@ -885,7 +885,7 @@ function buildSnapshotBase(st) {
       return {
         id: String(s.id),
         name: clampStr(s.name, 40, 'Student'),
-        color: clampStr(s.color, 16, '#22d3ee'),
+        color: clampStr(s.color, 16, '#ff7a1a'),
         points: clampInt(s.points, 0, MAX_POINTS, 0),
         completed: clampInt(s.completed, 0, 100000, 0),
         helpers: clampInt(s.helpers, 0, 100000, 0),

@@ -4,8 +4,8 @@ import { CONFIG } from './config.js';
 import { getState, mutate } from './state.js';
 
 const PALETTE = [
-  '#22d3ee', '#a78bfa', '#f472b6', '#fb923c', '#4ade80', '#facc15',
-  '#38bdf8', '#f87171', '#c084fc', '#34d399', '#fbbf24', '#60a5fa',
+  '#ff7a1a', '#ffc233', '#ff4d6d', '#ffd60a', '#fb923c', '#a3e635',
+  '#ff9f1c', '#fb7185', '#facc15', '#f472b6', '#34d399', '#ff6b35',
 ];
 
 export const NAME_MIN = 2;

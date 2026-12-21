@@ -143,7 +143,7 @@ function h(tag, props, ...kids) {
   return node;
 }
 
-function safeColor(c, fallback = '#8b93ff') {
+function safeColor(c, fallback = '#ffb347') {
   const s = String(c == null ? '' : c).trim();
   if (/^#[0-9a-fA-F]{3,8}$/.test(s)) return s;
   if (/^rgba?\([\d.,\s%]+\)$/.test(s)) return s;
@@ -288,7 +288,7 @@ function loadCreds() {
       me = {
         id: stu && stu.id ? stu.id : null,
         name: stu && stu.name ? String(stu.name) : 'You',
-        color: stu && stu.color ? stu.color : '#22d3ee',
+        color: stu && stu.color ? stu.color : '#ff7a1a',
         token: tok,
       };
     }
@@ -682,7 +682,7 @@ function confettiBurst(opts = {}) {
   const now = Date.now();
   if (now - confettiLast < 650) return;
   confettiLast = now;
-  const colors = ['#22d3ee', '#7c5cff', '#f472b6', '#facc15', '#4ade80', '#fb923c'];
+  const colors = ['#ff7a1a', '#ffc233', '#ff4d6d', '#ffd60a', '#fb923c', '#a3e635'];
   const w = confettiW || window.innerWidth;
   const h = confettiH || window.innerHeight;
   const count = opts.count || 64;
@@ -2389,7 +2389,7 @@ async function doJoin(ev) {
     me = {
       id: res.student.id,
       name: res.student.name,
-      color: res.student.color || '#22d3ee',
+      color: res.student.color || '#ff7a1a',
       token: res.token,
       joinedAt: Date.now(),
     };

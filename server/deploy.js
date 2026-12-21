@@ -12,10 +12,10 @@ const LIVE_DIRS_KEEP = 10;
 const FALLBACK_HTML = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>VibeClass — Live</title>
-<style>html,body{margin:0;height:100%;background:#0b1020;color:#e6edf7;font-family:system-ui,-apple-system,Segoe UI,sans-serif;display:grid;place-items:center}
-.card{padding:32px 40px;border-radius:18px;background:linear-gradient(145deg,#151c36,#0f1530);border:1px solid #26304f;text-align:center;max-width:440px}
-h1{margin:0 0 8px;font-size:22px;background:linear-gradient(90deg,#22d3ee,#a78bfa);-webkit-background-clip:text;background-clip:text;color:transparent}
-p{margin:0;color:#93a1bf;line-height:1.5;font-size:14px}</style></head>
+<style>html,body{margin:0;height:100%;background:#1e140d;color:#f8f2e5;font-family:system-ui,-apple-system,Segoe UI,sans-serif;display:grid;place-items:center}
+.card{padding:32px 40px;border-radius:18px;background:linear-gradient(145deg,#372d14,#2d1d12);border:1px solid #514324;text-align:center;max-width:440px}
+h1{margin:0 0 8px;font-size:22px;background:linear-gradient(90deg,#ff7a1a,#ffc233);-webkit-background-clip:text;background-clip:text;color:transparent}
+p{margin:0;color:#c1b391;line-height:1.5;font-size:14px}</style></head>
 <body><main class="card"><h1>Live preview</h1><p>Not deployed yet — merge a task through the gate and the class app will appear here.</p></main></body></html>`;
 
 function liveRoot() {
@@ -322,10 +322,36 @@ export async function rollback(sha) {
     if (!fs.existsSync(path.join(entry.dir, 'index.html'))) {
       return { ok: false, error: 'deploy directory no longer exists on disk' };
     }
+    // Same dist health check as deploy(): index.html + manifest.js non-empty and every
+    // listed feature file present, before touching the pointer (item 153).
+    const idx = path.join(entry.dir, 'index.html');
+    const man = path.join(entry.dir, 'manifest.js');
+    if (!fs.existsSync(idx) || fs.statSync(idx).size === 0) {
+      return { ok: false, error: 'health check failed: index.html missing or empty' };
+    }
+    if (!fs.existsSync(man) || fs.statSync(man).size === 0) {
+      return { ok: false, error: 'health check failed: manifest.js missing or empty' };
+    }
+    const features = verifyFeatureFiles(entry.dir);
+    if (!features.ok) return { ok: false, error: `health check failed: ${features.error}` };
+
+    // Keep the pre-switch pointer/history so a failed live probe restores them exactly.
+    const prevPointer = readJson(pointerPath(), null);
+    const prevHistory = listDeploys();
+
     writeJsonAtomic(pointerPath(), { sha: entry.sha, deployedAt: entry.deployedAt || Date.now(), dir: entry.dir });
     // Keep the active deploy first in history.
     const reordered = [entry, ...hist.filter((e) => e && e.dir !== entry.dir)].slice(0, HISTORY_KEEP);
     writeJsonAtomic(historyPath(), reordered);
+
+    // Verify through the real HTTP /live/ route; restore the previous pointer on failure.
+    const liveCheck = await verifyLiveServing(entry.sha, entry.dir, features.names || []);
+    if (!liveCheck.ok) {
+      if (prevPointer && prevPointer.dir && prevPointer.sha) writeJsonAtomic(pointerPath(), prevPointer);
+      else { try { fs.rmSync(pointerPath(), { force: true }); } catch { /* ignore */ } pointerCache = { key: '', value: null, checkedAt: 0 }; }
+      writeJsonAtomic(historyPath(), prevHistory);
+      return { ok: false, error: `live verification failed: ${liveCheck.error}` };
+    }
     return { ok: true };
   } catch (e) {
     return { ok: false, error: String(e?.message || e) };

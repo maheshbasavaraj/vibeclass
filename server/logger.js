@@ -50,7 +50,15 @@ function appendLine(line) {
     } catch {
       size = 0;
     }
-    if (size >= MAX_LOG_BYTES) return;
+    if (size >= MAX_LOG_BYTES) {
+      // Rotate once at the cap (server.log → server.log.1) and keep logging instead of
+      // silently dropping every later line (item 156). If rotation fails we still append.
+      try {
+        const rotated = `${f}.1`;
+        try { fs.rmSync(rotated, { force: true }); } catch { /* ignore */ }
+        fs.renameSync(f, rotated);
+      } catch { /* keep appending to the existing file */ }
+    }
     const p = fsp.appendFile(f, `${line}\n`, 'utf8').catch(() => {});
     pendingWrites.add(p);
     p.finally(() => pendingWrites.delete(p));

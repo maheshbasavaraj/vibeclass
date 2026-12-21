@@ -9,11 +9,11 @@
   border: 1px solid rgba(124, 108, 255, 0.28);
   font-size: 1.02rem;
   line-height: 1.5;
-  color: var(--ink, #eef0ff);
+  color: var(--ink, #fff6ec);
 }
 .shout-display.shout-pop { animation: shout-pop 0.32s cubic-bezier(0.2, 1.4, 0.4, 1); }
 .shout-actions { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
-.shout-count { color: var(--muted, #9aa0c8); font-size: 0.82rem; font-variant-numeric: tabular-nums; }
+.shout-count { color: var(--muted, #ecc49b); font-size: 0.82rem; font-variant-numeric: tabular-nums; }
 
 @keyframes shout-pop {
   0% { transform: scale(0.97); opacity: 0.55; }

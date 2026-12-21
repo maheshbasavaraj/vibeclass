@@ -55,3 +55,15 @@ export function resetLimiter() {
 export function limiterSize() {
   return buckets.size;
 }
+
+/** Drop map entries whose timestamp is at least maxAgeMs old; returns how many were removed. */
+export function pruneExpired(map, now = Date.now(), maxAgeMs = 0) {
+  let removed = 0;
+  for (const [key, ts] of map) {
+    if (!(now - ts < maxAgeMs)) {
+      map.delete(key);
+      removed += 1;
+    }
+  }
+  return removed;
+}
