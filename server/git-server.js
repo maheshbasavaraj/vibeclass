@@ -142,6 +142,8 @@ export async function notifyBranchPush(student, branch, sha) {
   try {
     return await submissionHandler({ student, branch, sha });
   } catch (err) {
+    // Handler failed → forget the dedupe key so a resend of this push can be retried (item 168).
+    recentPushes.delete(pushKey(student, branch, sha));
     logEvent('error', 'push_handler', { error: String(err?.message || err) });
     return null;
   }

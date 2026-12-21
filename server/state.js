@@ -362,9 +362,15 @@ async function persist({ backup = true } = {}) {
   if (!state) return;
   const tmp = `${CONFIG.stateFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   const json = JSON.stringify(state, null, 2);
-  await fsp.writeFile(tmp, json, 'utf8');
-  if (backup) await rotateBackups();
-  await fsp.rename(tmp, CONFIG.stateFile);
+  try {
+    await fsp.writeFile(tmp, json, 'utf8');
+    if (backup) await rotateBackups();
+    await fsp.rename(tmp, CONFIG.stateFile);
+  } catch (err) {
+    // Drop the orphaned *.tmp when the rename (e.g. state.json locked by a backup tool) fails (item 169).
+    try { await fsp.rm(tmp, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
 }
 
 /** Read + parse a JSON state file: object on success, undefined when missing, null when corrupt. */

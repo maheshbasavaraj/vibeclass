@@ -1332,7 +1332,12 @@ export function createRoutes() {
         const deploy = await loadMod('./deploy.js');
         if (typeof deploy.rollback !== 'function') throw new Error('missing rollback');
         const result = await deploy.rollback(sha);
-        return res.json(result && typeof result === 'object' ? result : { ok: false, error: 'rollback failed' });
+        const body = result && typeof result === 'object' ? result : { ok: false, error: 'rollback failed' };
+        if (body.ok) return res.json(body);
+        // Real HTTP status for failures (item 170): unknown deploy → 404, ambiguous /
+        // health / live-verification failure → 409; body shape stays { ok:false, error }.
+        const { code, ...rest } = body;
+        return res.status(code === 'not_found' ? 404 : 409).json(rest);
       } catch {
         return res.status(503).json({ error: 'Deploy module unavailable' });
       }

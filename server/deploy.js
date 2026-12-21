@@ -42,11 +42,17 @@ function readJson(file, fallback) {
 const POINTER_TTL_MS = 500;
 let pointerCache = { key: '', value: null, checkedAt: 0 };
 
-function writeJsonAtomic(file, obj) {
+export function writeJsonAtomic(file, obj) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2));
-  fs.renameSync(tmp, file);
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2));
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    // Never leak a *.tmp beside the live file when the write or the rename fails (item 169).
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
   if (file === pointerPath()) pointerCache = { key: '', value: null, checkedAt: 0 };
 }
 
@@ -333,25 +339,25 @@ export async function rollback(sha) {
     let entry = usable.find((e) => e.sha === key);
     if (!entry) {
       const matches = usable.filter((e) => e.sha.startsWith(key));
-      if (matches.length > 1) return { ok: false, error: `ambiguous sha prefix: ${key}` };
+      if (matches.length > 1) return { ok: false, code: 'conflict', error: `ambiguous sha prefix: ${key}` };
       entry = matches[0];
     }
-    if (!entry) return { ok: false, error: `no deploy found for ${key}` };
+    if (!entry) return { ok: false, code: 'not_found', error: `no deploy found for ${key}` };
     if (!fs.existsSync(path.join(entry.dir, 'index.html'))) {
-      return { ok: false, error: 'deploy directory no longer exists on disk' };
+      return { ok: false, code: 'not_found', error: 'deploy directory no longer exists on disk' };
     }
     // Same dist health check as deploy(): index.html + manifest.js non-empty and every
     // listed feature file present, before touching the pointer (item 153).
     const idx = path.join(entry.dir, 'index.html');
     const man = path.join(entry.dir, 'manifest.js');
     if (!fs.existsSync(idx) || fs.statSync(idx).size === 0) {
-      return { ok: false, error: 'health check failed: index.html missing or empty' };
+      return { ok: false, code: 'conflict', error: 'health check failed: index.html missing or empty' };
     }
     if (!fs.existsSync(man) || fs.statSync(man).size === 0) {
-      return { ok: false, error: 'health check failed: manifest.js missing or empty' };
+      return { ok: false, code: 'conflict', error: 'health check failed: manifest.js missing or empty' };
     }
     const features = verifyFeatureFiles(entry.dir);
-    if (!features.ok) return { ok: false, error: `health check failed: ${features.error}` };
+    if (!features.ok) return { ok: false, code: 'conflict', error: `health check failed: ${features.error}` };
 
     // Keep the pre-switch pointer/history so a failed live probe restores them exactly.
     const prevPointer = readJson(pointerPath(), null);
@@ -368,7 +374,7 @@ export async function rollback(sha) {
       if (prevPointer && prevPointer.dir && prevPointer.sha) writeJsonAtomic(pointerPath(), prevPointer);
       else { try { fs.rmSync(pointerPath(), { force: true }); } catch { /* ignore */ } pointerCache = { key: '', value: null, checkedAt: 0 }; }
       writeJsonAtomic(historyPath(), prevHistory);
-      return { ok: false, error: `live verification failed: ${liveCheck.error}` };
+      return { ok: false, code: 'conflict', error: `live verification failed: ${liveCheck.error}` };
     }
     return { ok: true };
   } catch (e) {

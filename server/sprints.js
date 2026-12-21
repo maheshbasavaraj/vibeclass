@@ -169,6 +169,54 @@ async function runHealthAudit() {
   }
 }
 
+/**
+ * Freeze-end task cleanup (exported for tests). Releases claimed/rejected tasks to backlog;
+ * marks submitted/gating stragglers with no verdict as rejected — but only when the gate
+ * queue has actually drained (item 167): a still-running gate job would otherwise mark the
+ * same task `merged` afterwards, diverging from the backlog state set here.
+ */
+export function applyFreezeCleanup(state, drainInfo = { drained: true }) {
+  const drained = !!drainInfo.drained;
+  for (const task of state.tasks || []) {
+    if (!task) continue;
+    if (task.status === 'claimed' || task.status === 'rejected') {
+      const wasRejected = task.status === 'rejected';
+      if (!transitionTask(task, 'backlog').ok) {
+        task.status = 'backlog';
+        task.claimedBy = null;
+        task.claimedAt = null;
+      }
+      addHistory(task, {
+        event: 'released',
+        text: wasRejected
+          ? 'Carried over to backlog at sprint freeze (was rejected, not merged)'
+          : 'Released at freeze (not submitted)',
+      });
+    } else if (
+      drained &&
+      (task.status === 'submitted' || task.status === 'gating') &&
+      task.submission &&
+      task.submission.verdict == null
+    ) {
+      task.submission.verdict = 'rejected';
+      task.submission.reason = 'submitted after sprint freeze — push again next sprint';
+      if (!Array.isArray(task.submission.checks)) task.submission.checks = [];
+      if (!transitionTask(task, 'backlog').ok) {
+        task.status = 'backlog';
+        task.claimedBy = null;
+        task.claimedAt = null;
+      }
+      addHistory(task, { event: 'rejected', text: 'Submission dropped at freeze' });
+      addActivity(state, {
+        type: 'reject',
+        text: `⏱️ "${task.title}" submission dropped at freeze`,
+        taskId: task.id,
+        level: 'warn',
+      });
+    }
+  }
+}
+
 async function onFreezeEnd() {
   if (transitioning) return;
   transitioning = true;
@@ -198,44 +246,7 @@ async function onFreezeEnd() {
     // Reject stragglers still queued + release claimed-but-unsubmitted tasks.
     await mutate((state) => {
       if (state.session.sprint.phase !== 'review') return;
-      const now = Date.now();
-      for (const task of state.tasks) {
-        if (!task) continue;
-        if (task.status === 'claimed' || task.status === 'rejected') {
-          const wasRejected = task.status === 'rejected';
-          if (!transitionTask(task, 'backlog').ok) {
-            task.status = 'backlog';
-            task.claimedBy = null;
-            task.claimedAt = null;
-          }
-          addHistory(task, {
-            event: 'released',
-            text: wasRejected
-              ? 'Carried over to backlog at sprint freeze (was rejected, not merged)'
-              : 'Released at freeze (not submitted)',
-          });
-        } else if (
-          (task.status === 'submitted' || task.status === 'gating') &&
-          task.submission &&
-          task.submission.verdict == null
-        ) {
-          task.submission.verdict = 'rejected';
-          task.submission.reason = 'submitted after sprint freeze — push again next sprint';
-          if (!Array.isArray(task.submission.checks)) task.submission.checks = [];
-          if (!transitionTask(task, 'backlog').ok) {
-            task.status = 'backlog';
-            task.claimedBy = null;
-            task.claimedAt = null;
-          }
-          addHistory(task, { event: 'rejected', text: 'Submission dropped at freeze' });
-          addActivity(state, {
-            type: 'reject',
-            text: `⏱️ "${task.title}" submission dropped at freeze`,
-            taskId: task.id,
-            level: 'warn',
-          });
-        }
-      }
+      applyFreezeCleanup(state, drainInfo);
     });
     if (epoch !== sessionEpoch) return;
 

@@ -83,8 +83,13 @@ export async function createStudent(rawName) {
     const highest = Math.max(Number(state.counters.student) || 0, nums.length ? Math.max(...nums) : 0);
     const nextId = highest + 1;
     state.counters.student = nextId;
-    // Pick the first palette color not already in heavy use (falls back to modulo).
-    const color = PALETTE[existing.length % PALETTE.length];
+    // Pick the first palette color not already used by a current student, falling back to
+    // modulo when every color is taken (item 171: after a kick, existing.length % len could
+    // collide with a color a remaining student still wears).
+    const usedColors = new Set(existing.map((s) => String(s.color || '').toLowerCase()));
+    const color =
+      PALETTE.find((c) => !usedColors.has(c.toLowerCase())) ||
+      PALETTE[existing.length % PALETTE.length];
     const st = {
       id: `s${nextId}`,
       name: finalName,
