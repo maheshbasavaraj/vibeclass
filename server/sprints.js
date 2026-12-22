@@ -186,6 +186,9 @@ export function applyFreezeCleanup(state, drainInfo = { drained: true }) {
         task.claimedBy = null;
         task.claimedAt = null;
       }
+      // A carried-over task must not keep the previous student's submission (item 178):
+      // the next claimer would otherwise inherit its sha/verdict/attempt count.
+      task.submission = null;
       addHistory(task, {
         event: 'released',
         text: wasRejected
@@ -206,6 +209,9 @@ export function applyFreezeCleanup(state, drainInfo = { drained: true }) {
         task.claimedBy = null;
         task.claimedAt = null;
       }
+      // Same as the carry-over branch above: the dropped submission is recorded in history,
+      // but the task returns to the backlog clean (item 178).
+      task.submission = null;
       addHistory(task, { event: 'rejected', text: 'Submission dropped at freeze' });
       addActivity(state, {
         type: 'reject',

@@ -38,7 +38,9 @@ export function redactSecrets(input) {
     .replace(/\/\/[^/@\s:]+(?::[^/@\s]*)?@/g, '//***@') // http://user:token@host
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9+/=._~-]+/gi, '$1 ***')
     .replace(/([?&](?:token|studentToken|teacherToken|pin|password|pass|key|apiKey|api_key)=)[^&\s"'`]+/gi, '$1***')
-    .replace(/(\b(?:x-student-token|x-teacher-token|authorization|teacherPin|apiKey|api_key|password)\b\s*[:=]\s*)"?[^\s",}]+/gi, '$1***');
+    .replace(/(\b(?:x-student-token|x-teacher-token|authorization|teacherPin|apiKey|api_key|password)\b\s*[:=]\s*)"?[^\s",}]+/gi, '$1***')
+    // JSON-shaped secrets in structured details (logEvent 3rd arg, item 177)
+    .replace(/("(?:token|studentToken|teacherToken|pin|password|pass|key|apiKey|api_key|secret)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi, '$1"***"');
 }
 
 const pendingWrites = new Set();
@@ -85,8 +87,20 @@ function appendLine(line) {
   }
 }
 
-export function logEvent(level, msg) {
-  const body = redactSecrets(String(msg == null ? '' : msg).replace(/[\r\n]+/g, ' ')).slice(0, 600);
+export function logEvent(level, msg, details) {
+  // Call sites pass a structured details object (path, error, sha, …) as a third arg.
+  // Serialise it into the line so the context is not silently dropped (item 177).
+  let extra = '';
+  if (details !== undefined && details !== null) {
+    try {
+      extra = ` ${typeof details === 'string' ? details : JSON.stringify(details)}`;
+    } catch {
+      extra = ' [unserialisable details]';
+    }
+  }
+  const body = redactSecrets(String(msg == null ? '' : msg) + extra)
+    .replace(/[\r\n]+/g, ' ')
+    .slice(0, 900);
   const line = `${new Date().toISOString()} [${String(level || 'info').toUpperCase()}] ${body}`;
   try {
     console.log(line);

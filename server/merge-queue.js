@@ -189,14 +189,16 @@ function queueFilePath() {
   return CONFIG.queueFile || path.join(CONFIG.dataDir, 'queue.json');
 }
 
-function persistQueue() {
+export function persistQueue() {
+  const file = queueFilePath();
+  const tmp = `${file}.${process.pid}.tmp`;
   try {
-    const file = queueFilePath();
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify({ updatedAt: Date.now(), jobs }, null, 2), 'utf8');
     fs.renameSync(tmp, file);
   } catch (e) {
+    // Never leave a queue.json.<pid>.tmp behind when the write or rename fails (item 179).
+    try { fs.rmSync(tmp, { force: true }); } catch {}
     try { logEvent('warn', 'queue_persist_failed', { error: String(e?.message || e).slice(0, 200) }); } catch {}
   }
 }

@@ -1773,8 +1773,9 @@ function renderHealth() {
     return;
   }
   const ok = hdata.ok;
+  const skipped = hdata.skipped === true;
   badge.className = `badge ${ok === true ? 'good' : ok === false ? 'bad' : 'warn'}`;
-  badge.textContent = ok === true ? 'healthy' : ok === false ? 'failing' : 'error';
+  badge.textContent = skipped ? 'skipped' : ok === true ? 'healthy' : ok === false ? 'failing' : 'error';
 
   const b = hdata.build && typeof hdata.build === 'object' ? hdata.build : null;
   const t = hdata.tests && typeof hdata.tests === 'object' ? hdata.tests : null;

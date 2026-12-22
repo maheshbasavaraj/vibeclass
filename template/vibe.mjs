@@ -222,8 +222,21 @@ export const FORBIDDEN_PATHS = [
   /^src\/main\.js$/i,
 ];
 
+/** Any dotfile/dot-directory segment (.git, .github, .env, .gitignore …) is never allowed. */
+export function hasDotSegment(filePath) {
+  return String(filePath || '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .some((s) => s.length > 1 && s.startsWith('.') && s !== '..');
+}
+
 export function isForbiddenPath(filePath) {
   const f = normalizeRepoPath(filePath);
+  const base = path.posix.basename(f);
+  // Dotfiles/dot-directories and secret-ish extensions — mirrors the server gate
+  // (merge-queue.js isForbidden) so --dry-run rejects what the gate would reject.
+  if (hasDotSegment(f)) return true;
+  if (base === '.env' || base.startsWith('.env.') || /\.(pem|key|p12|pfx)$/i.test(base)) return true;
   return FORBIDDEN_PATHS.some((re) => re.test(f));
 }
 

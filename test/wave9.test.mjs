@@ -82,7 +82,8 @@ test('applyFreezeCleanup leaves submitted/gating stragglers alone while the gate
   assert.equal(res.out.busyActivity, 0);
   // Drained queue: stragglers are rejected + sent back to backlog, one activity entry each.
   assert.deepEqual(res.out.idleStatus, ['backlog', 'backlog', 'backlog']);
-  assert.deepEqual(res.out.idleVerdicts, [null, 'rejected', 'rejected']);
+  // item 178: dropped submissions are cleared, so the next claimer starts clean.
+  assert.deepEqual(res.out.idleVerdicts, [null, null, null]);
   assert.equal(res.out.idleActivity, 2);
   assert.deepEqual(res.out.idleHistory[1], ['rejected']);
 });
