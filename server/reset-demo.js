@@ -43,7 +43,9 @@ async function main() {
   const present = exists
     ? fs.readdirSync(dataDir).filter((name) => {
         if (targets.includes(name)) return true;
-        return /^state\.json(\.|$)/.test(name); // .bak1..3, .bad.<ts>, .tmp
+        if (/^state\.json(\.|$)/.test(name)) return true; // .bak1..3, .bad.<ts>, .tmp
+        // Rotated logs, queue writer leftovers and other scratch files (*.tmp / *.bak).
+        return /^queue\.json\./.test(name) || /^server\.log\./.test(name) || /\.(tmp|bak)$/i.test(name);
       })
     : [];
 

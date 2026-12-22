@@ -397,6 +397,19 @@ function sendFallbackHtml(res) {
 }
 
 /**
+ * True when a path/query segment names the live sha exactly, or is an unambiguous
+ * prefix of at least 8 chars of it (4 chars was too loose — it matched random words,
+ * and a longer segment starting with the sha matched too).
+ */
+export function shaMatchesLive(segment, liveSha) {
+  if (!segment || !liveSha) return false;
+  const v = String(segment).toLowerCase();
+  const sha = String(liveSha).toLowerCase();
+  if (v === sha) return true;
+  return v.length >= 8 && v.length < sha.length && sha.startsWith(v);
+}
+
+/**
  * Express handler for /live/*.
  *  - current.json pointer is cached in memory (TTL re-stat) so deploys appear without restart.
  *  - index.html is always `Cache-Control: no-store` (fresh shell after every deploy).
@@ -438,12 +451,7 @@ export function serveLive(req, res) {
 
   const liveSha = String(live.sha || '');
   const shaParam = (/(?:^|&)v=([^&]+)/.exec(query) || [])[1] || '';
-  const matchesLiveSha = (s) => {
-    if (!s || !liveSha) return false;
-    const v = String(s);
-    if (v.length < 4) return false;
-    return liveSha === v || liveSha.startsWith(v) || v.startsWith(liveSha);
-  };
+  const matchesLiveSha = (s) => shaMatchesLive(s, liveSha);
 
   // Versioned asset path: /live/<sha>/<asset> — strip the sha prefix and mark immutable.
   let immutable = false;

@@ -100,6 +100,12 @@ export function loadCached(abs) {
     fileCache.set(abs, entry);
     cacheBytes += raw.length;
     evictIfNeeded();
+  } else if (hit) {
+    // The file grew past MAX_ENTRY_BYTES (or otherwise became non-cacheable): drop the
+    // stale entry and its bytes so it is not re-gzipped on every request or counted forever.
+    fileCache.delete(abs);
+    cacheBytes -= hit.raw.length + (hit.gz ? hit.gz.length : 0);
+    if (cacheBytes < 0) cacheBytes = 0;
   }
   return entry;
 }
@@ -215,4 +221,9 @@ export function createStaticMiddleware(root, opts = {}) {
 /** Test hook: number of cached entries (diagnostics). */
 export function staticCacheSize() {
   return fileCache.size;
+}
+
+/** Test hook: bytes currently accounted to the file cache (diagnostics). */
+export function staticCacheBytes() {
+  return cacheBytes;
 }

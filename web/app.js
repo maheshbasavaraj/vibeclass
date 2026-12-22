@@ -361,7 +361,10 @@ async function api(path, { method = 'GET', body, teacher = true, student = true 
     else if (typeof data === 'string' && data.trim() && !data.trim().startsWith('<')) msg = data.trim().slice(0, 200);
     const err = new Error(msg);
     err.status = res.status;
-    if (res.status === 401 && tt) teacherExpired();
+    // A 401 only means "teacher token expired" when teacher auth was actually what failed:
+    // no student token was attached, or the server blamed the teacher token. Otherwise a
+    // stale student token (e.g. a kicked student) would wipe the teacher session.
+    if (res.status === 401 && tt && (!st || /teacher/i.test(msg))) teacherExpired();
     throw err;
   }
   return data;

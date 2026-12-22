@@ -204,12 +204,23 @@ export function persistQueue() {
 }
 
 function readQueueFile() {
+  let raw;
   try {
-    const raw = fs.readFileSync(queueFilePath(), 'utf8');
+    raw = fs.readFileSync(queueFilePath(), 'utf8');
+  } catch (e) {
+    // Quiet when the queue file simply doesn't exist yet; anything else is worth a warn.
+    if (e && e.code !== 'ENOENT') {
+      try { logEvent('warn', 'queue_read_failed', { error: String(e?.message || e).slice(0, 200) }); } catch {}
+    }
+    return [];
+  }
+  try {
     const obj = JSON.parse(raw);
     const list = Array.isArray(obj) ? obj : Array.isArray(obj?.jobs) ? obj.jobs : [];
     return list.filter((j) => j && typeof j === 'object' && j.submission && j.submission.sha && j.submission.branch);
-  } catch {
+  } catch (e) {
+    // A corrupt queue.json used to silently drop every pending gate job at boot.
+    try { logEvent('warn', 'queue_read_failed', { error: String(e?.message || e).slice(0, 200) }); } catch {}
     return [];
   }
 }
