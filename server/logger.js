@@ -6,6 +6,10 @@ import path from 'node:path';
 import { CONFIG } from './config.js';
 
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
+// After a rotation fails (e.g. server.log.1 locked on Windows), don't pay the sync
+// stat + rm + rename on every single line — skip rotation attempts for 60 s (item 203).
+const ROTATE_RETRY_MS = Number(process.env.VC_LOG_ROTATE_RETRY_MS) > 0 ? Number(process.env.VC_LOG_ROTATE_RETRY_MS) : 60000;
+let rotateBlockedUntil = 0;
 let fileWarned = false;
 
 function warnFileError(err) {
@@ -55,20 +59,26 @@ export async function flushLogs() {
 function appendLine(line) {
   try {
     const f = logFilePath();
-    let size = 0;
-    try {
-      size = fs.statSync(f).size;
-    } catch {
-      size = 0;
-    }
-    if (size >= MAX_LOG_BYTES) {
-      // Rotate once at the cap (server.log → server.log.1) and keep logging instead of
-      // silently dropping every later line (item 156). If rotation fails we still append.
+    if (Date.now() >= rotateBlockedUntil) {
+      let size = 0;
       try {
-        const rotated = `${f}.1`;
-        try { fs.rmSync(rotated, { force: true }); } catch { /* ignore */ }
-        fs.renameSync(f, rotated);
-      } catch { /* keep appending to the existing file */ }
+        size = fs.statSync(f).size;
+      } catch {
+        size = 0;
+      }
+      if (size >= MAX_LOG_BYTES) {
+        // Rotate once at the cap (server.log → server.log.1) and keep logging instead of
+        // silently dropping every later line (item 156). If rotation fails we still append,
+        // and back off for ROTATE_RETRY_MS before trying again (item 203).
+        try {
+          const rotated = `${f}.1`;
+          try { fs.rmSync(rotated, { force: true }); } catch { /* ignore */ }
+          fs.renameSync(f, rotated);
+          rotateBlockedUntil = 0;
+        } catch {
+          rotateBlockedUntil = Date.now() + ROTATE_RETRY_MS;
+        }
+      }
     }
     const p = fsp.appendFile(f, `${line}\n`, 'utf8').then(
       () => {

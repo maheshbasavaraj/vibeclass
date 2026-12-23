@@ -327,7 +327,7 @@ function clearStudent() {
 // Networking
 // ---------------------------------------------------------------------------
 
-async function api(path, { method = 'GET', body, teacher = true, student = true } = {}) {
+async function api(path, { method = 'GET', body, teacher = true, student = true, timeoutMs = 20000 } = {}) {
   const headers = {};
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   const st = student && me && me.token ? me.token : '';
@@ -335,25 +335,47 @@ async function api(path, { method = 'GET', body, teacher = true, student = true 
   const tt = teacher && teacherToken ? teacherToken : '';
   if (tt) headers['x-teacher-token'] = tt;
 
-  let res;
-  try {
-    res = await fetch(path, {
-      method,
-      headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-      cache: 'no-store',
-    });
-  } catch {
-    const e = new Error('Network error — is the server reachable?');
+  // A half-open connection must not leave a spinner waiting forever: abort the request
+  // after `timeoutMs` (default 20 s) and reject with a clear timeout error (item 206).
+  const limitMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : 20000;
+  const limitLabel = limitMs >= 1000 ? `${Math.round(limitMs / 1000)}s` : `${limitMs}ms`;
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), limitMs) : null;
+  const timedOut = () => {
+    const e = new Error(`Request timed out after ${limitLabel} — is the server reachable?`);
+    e.timeout = true;
     e.network = true;
-    throw e;
-  }
+    return e;
+  };
 
+  let res;
   let data = null;
-  const ct = res.headers.get('content-type') || '';
   try {
-    data = ct.includes('json') ? await res.json() : await res.text();
-  } catch { data = null; }
+    try {
+      res = await fetch(path, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        cache: 'no-store',
+        ...(ctrl ? { signal: ctrl.signal } : {}),
+      });
+    } catch {
+      if (ctrl && ctrl.signal.aborted) throw timedOut();
+      const e = new Error('Network error — is the server reachable?');
+      e.network = true;
+      throw e;
+    }
+
+    const ct = res.headers.get('content-type') || '';
+    try {
+      data = ct.includes('json') ? await res.json() : await res.text();
+    } catch {
+      if (ctrl && ctrl.signal.aborted) throw timedOut();
+      data = null;
+    }
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;

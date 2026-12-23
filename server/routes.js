@@ -141,8 +141,22 @@ function taskIdParam(req) {
   return Number.isInteger(id) && id > 0 ? id : null;
 }
 
-function requestHost(req) {
-  const host = (req.headers && req.headers.host) || `localhost:${CONFIG.port}`;
+// Accept only a plausible host[:port] (DNS name, dotted quad, or bracketed IPv6 literal).
+const HOST_RE = /^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::(\d{1,5}))?$/;
+
+/**
+ * Host + protocol for clone/web URLs. The Host header is fully client-controlled, so a
+ * malformed or hostile value (spaces, quotes, CR/LF, slashes) must never land in a
+ * copy-paste clone command — fall back to localhost:<port> (item 204).
+ */
+export function requestHost(req) {
+  const raw = req && req.headers && typeof req.headers.host === 'string' ? req.headers.host : '';
+  let host = `localhost:${CONFIG.port}`;
+  if (raw && raw.length <= 255) {
+    const m = HOST_RE.exec(raw);
+    const port = m && m[1] !== undefined ? Number(m[1]) : null;
+    if (m && (port === null || (port >= 1 && port <= 65535))) host = raw;
+  }
   const proto = (req.protocol || 'http').replace(/[^a-z]/gi, '') || 'http';
   return { host, proto };
 }

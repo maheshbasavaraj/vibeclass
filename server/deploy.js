@@ -5,6 +5,7 @@ import path from 'node:path';
 import { CONFIG } from './config.js';
 import { runBuild } from './sandbox.js';
 import { serveFile } from './gate/static.js';
+import { logEvent } from './logger.js';
 
 const HISTORY_KEEP = 5;
 const LIVE_DIRS_KEEP = 10;
@@ -28,10 +29,28 @@ function historyPath() {
   return path.join(liveRoot(), 'history.json');
 }
 
+// Signature (file + mtime/size + error) of the last logged corrupt-read failure, so a
+// corrupt pointer re-read on every TTL expiry warns once instead of every 500 ms.
+const readWarned = new Map();
+
 function readJson(file, fallback) {
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    readWarned.delete(file);
+    return parsed;
+  } catch (err) {
+    // Missing file is the normal "nothing deployed yet" case; anything else (corrupt JSON,
+    // EACCES, EISDIR) means a file that exists cannot be read → leave a server-side clue.
+    if (!err || err.code !== 'ENOENT') {
+      let sig = `${err?.code || ''}:${String(err?.message || err)}`;
+      try { const st = fs.statSync(file); sig += `:${st.mtimeMs}:${st.size}`; } catch { /* gone */ }
+      if (readWarned.get(file) !== sig) {
+        readWarned.set(file, sig);
+        try {
+          logEvent('warn', 'deploy_read_failed', { path: file, error: String(err?.message || err).slice(0, 200) });
+        } catch { /* logging must never break the live view */ }
+      }
+    }
     return fallback;
   }
 }

@@ -7,6 +7,7 @@ import { registerChild, unregisterChild, killChild } from './gate/proc-registry.
 
 const MAX_STREAM = 200000; // keep at most the last ~200KB of each stream
 const DIFF_CAPTURE_CHARS = 40000; // hard cap on git diff output the gate will even read
+const SYNTAX_CHECK_CONCURRENCY = 4; // max parallel `node --check` processes (item 205)
 
 /** Persistent queue worktree path: <dataDir>/work/queue */
 export function getQueueDir() {
@@ -221,14 +222,23 @@ export async function syntaxCheck(dir, files = []) {
     .map((f) => String(f).replace(/\\/g, '/'))
     .filter((f) => /\.(?:js|mjs|cjs)$/i.test(f));
   if (jsFiles.length === 0) return { ok: true, out: '' };
-  const results = await Promise.all(
-    jsFiles.map(async (f) => {
+  // Bounded pool: a large diff must not spawn one `node --check` per file all at once
+  // (200 files → 200 node processes). At most SYNTAX_CHECK_CONCURRENCY run concurrently.
+  const results = new Array(jsFiles.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < jsFiles.length) {
+      const i = next++;
+      const f = jsFiles[i];
       const r = await runCmd(process.execPath, ['--check', f], { cwd: dir, timeoutMs: 20000 });
-      if (r.ok) return null;
-      const msg = combined(r, 300).split('\n').slice(0, 3).join(' | ');
-      return `${f}: ${msg}`;
-    })
-  );
+      if (!r.ok) {
+        const msg = combined(r, 300).split('\n').slice(0, 3).join(' | ');
+        results[i] = `${f}: ${msg}`;
+      }
+    }
+  };
+  const workers = Math.min(SYNTAX_CHECK_CONCURRENCY, jsFiles.length);
+  await Promise.all(Array.from({ length: workers }, () => worker()));
   const failures = results.filter(Boolean);
   return { ok: failures.length === 0, out: failures.join('\n') };
 }
