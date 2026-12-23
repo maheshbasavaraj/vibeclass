@@ -420,16 +420,18 @@ export function shaMatchesLive(segment, liveSha) {
  *  - Falls back to a built-in "not deployed yet" page.
  */
 export function serveLive(req, res) {
-  const live = readPointer();
-  if (!live) {
-    sendFallbackHtml(res);
-    return;
-  }
-
+  // Method check first (item 187): before anything is deployed, a POST used to fall
+  // through to the fallback HTML and answer 200.
   const method = String(req.method || 'GET').toUpperCase();
   if (method !== 'GET' && method !== 'HEAD') {
     res.setHeader('Allow', 'GET, HEAD');
     plainText(res, 405, 'Method not allowed');
+    return;
+  }
+
+  const live = readPointer();
+  if (!live) {
+    sendFallbackHtml(res);
     return;
   }
 

@@ -338,9 +338,12 @@ function llmStatus() {
   };
 }
 
-/** RFC-4180 CSV cell escaping. */
-function csvCell(v) {
-  const s = v == null ? '' : String(v);
+/** RFC-4180 CSV cell escaping + spreadsheet formula neutralisation (item 189). */
+export function csvCell(v) {
+  let s = v == null ? '' : String(v);
+  // Student names / kudos reasons are user input: a cell starting with = + - @ (or a
+  // control char) is executed as a formula by Excel/Sheets. Prefix a single quote.
+  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 

@@ -42,8 +42,42 @@ function trunc(s, n = 2000) {
   return str.length > n ? `${str.slice(0, n)}…` : str;
 }
 
+/**
+ * A crash/restart during the `review` phase used to leave the class stuck forever:
+ * tick() ignores `review`, startSprint() answers 409 for it, and the in-process review
+ * promise is gone. Advance the sprint to `between` so the break/autoNext flow resumes.
+ */
+export function readResumedSprintState(state) {
+  return !!(state && state.session && state.session.sprint && state.session.sprint.phase === 'review');
+}
+
+export function recoverInterruptedReview(state) {
+  const sp = state && state.session && state.session.sprint;
+  if (!sp || sp.phase !== 'review') return false;
+  sp.phase = 'between';
+  sp.startedAt = null;
+  sp.remainingMs = null;
+  // breakSec = 0 legitimately skips the break (same rule as onFreezeEnd).
+  const rawBreak = Number(sp.breakSec);
+  const brk = Math.max(0, Number.isFinite(rawBreak) ? rawBreak : 20) * 1000;
+  sp.endsAt = sp.autoNext ? Date.now() + brk : null;
+  addActivity(state, {
+    type: 'sprint',
+    text: `♻️ Recovered sprint ${sp.number} after an interrupted manager review`,
+    level: 'warn',
+  });
+  return true;
+}
+
 export function initSprints() {
   if (ticker) return;
+  try {
+    if (readResumedSprintState(getState())) {
+      mutate((state) => {
+        recoverInterruptedReview(state);
+      }).catch(() => {});
+    }
+  } catch { /* store not ready — nothing to recover */ }
   ticker = setInterval(() => {
     tick().catch(() => {});
   }, 250);
@@ -511,7 +545,7 @@ export function synthesizeKudos(byStudent, merged, sprintNumber) {
 }
 
 /** Per-sprint recap: merged count, points awarded, podium, top student + kudos (item 45, wave 2). */
-function computeSprintRecap(state, sp, sprintNumber, summary) {
+export function computeSprintRecap(state, sp, sprintNumber, summary) {
   const sprintStart = Number(sp.startedAt) || 0;
   const merged = [];
   for (const t of state.tasks || []) {
@@ -545,7 +579,14 @@ function computeSprintRecap(state, sp, sprintNumber, summary) {
     (a, b) => b.points - a.points || b.tasks - a.tasks || String(a.name).localeCompare(String(b.name))
   );
   const topStudent = ranked[0] || null;
-  const podium = ranked.slice(0, 3).map((s, i) => ({ rank: i + 1, studentId: s.id, name: s.name, points: s.points, tasks: s.tasks }));
+  // Competition ranking (1,1,3) when points+tasks tie — same rule as the leaderboard (item 145).
+  const podium = [];
+  for (let i = 0; i < Math.min(3, ranked.length); i += 1) {
+    const s = ranked[i];
+    const prev = podium[i - 1];
+    const rank = prev && prev.points === s.points && prev.tasks === s.tasks ? prev.rank : i + 1;
+    podium.push({ rank, studentId: s.id, name: s.name, points: s.points, tasks: s.tasks });
+  }
   const mergedTasks = merged.slice(-20).map(({ t, mergedTs }) => {
     const claimedAt = Number(t.claimedAt) || 0;
     const sub = t.submission && typeof t.submission === 'object' ? t.submission : null;

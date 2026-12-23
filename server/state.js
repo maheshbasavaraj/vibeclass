@@ -170,7 +170,7 @@ function sanitizeBadges(raw) {
   return out;
 }
 
-function sanitizeState(st) {
+export function sanitizeState(st) {
   // --- session / sprint ---
   const session = st.session;
   session.title = clampStr(session.title, 80, 'VibeClass') || 'VibeClass';
@@ -248,11 +248,17 @@ function sanitizeState(st) {
     if (!DIFFICULTIES.has(t.difficulty)) t.difficulty = 'medium';
     if (!validStatuses.has(t.status)) t.status = 'backlog';
     if (t.claimedBy != null && typeof t.claimedBy === 'string' && !validIds.has(t.claimedBy)) {
-      // Owner vanished (kicked/removed): return the task to the pool.
+      // Owner vanished (kicked/removed): return the task to the pool. Clear the
+      // submission too (item 188) — otherwise the next claimer inherits the gone
+      // student's sha/verdict exactly like the freeze-cleanup leak fixed in item 178.
       if (t.status !== 'merged') {
         t.status = 'backlog';
         t.claimedBy = null;
         t.claimedAt = null;
+        if (t.submission != null) {
+          t.submission = null;
+          addHistory(t, { event: 'released', text: 'Released (owner no longer in session)' });
+        }
       }
     }
     t.claimedAt = clampNumOrNull(t.claimedAt, 0);
