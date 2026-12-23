@@ -43,7 +43,24 @@ export function contentTypeFor(file) {
 
 export function acceptsGzip(req) {
   const ae = req && req.headers ? req.headers['accept-encoding'] : '';
-  return /\bgzip\b/i.test(String(ae || ''));
+  const parts = String(ae || '').split(',').map((x) => x.trim()).filter(Boolean);
+  let gzipQ = null;
+  let starQ = null;
+  for (const part of parts) {
+    const [rawName, ...params] = part.split(';');
+    const name = rawName.trim().toLowerCase();
+    if (name !== 'gzip' && name !== 'x-gzip' && name !== '*') continue;
+    let q = 1;
+    for (const p of params) {
+      const m = /^q\s*=\s*([0-9.]+)$/i.exec(p.trim());
+      if (m) q = Number(m[1]);
+    }
+    if (name === '*') starQ = q;
+    else gzipQ = q;
+  }
+  // An explicit gzip entry wins over `*`; q=0 means "not acceptable" (item 196).
+  if (gzipQ != null) return gzipQ > 0;
+  return starQ != null && starQ > 0;
 }
 
 // abs path -> { mtimeMs, size, type, etag, raw, gz, usedAt }

@@ -96,7 +96,7 @@ async function probeHermes() {
   return r.found;
 }
 
-function runHermesArgv(args, timeoutMs) {
+export function runHermesArgv(args, timeoutMs) {
   return new Promise((resolve) => {
     let done = false;
     let timer = null;
@@ -126,7 +126,16 @@ function runHermesArgv(args, timeoutMs) {
         finish(true);
       });
     };
-    timer = setTimeout(() => finish(false), timeoutMs);
+    timer = setTimeout(() => {
+      if (done) return;
+      // Kill the hung probe child too (item 192) — runHermes() already does this;
+      // resolving without killing left an orphan `hermes --version` behind.
+      try { active?.kill('SIGKILL'); } catch { /* ignore */ }
+      if (process.platform === 'win32' && active?.pid) {
+        try { spawn('taskkill', ['/pid', String(active.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }); } catch { /* ignore */ }
+      }
+      finish(false);
+    }, timeoutMs);
     attempt('hermes', false);
   });
 }

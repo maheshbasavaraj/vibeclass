@@ -30,6 +30,7 @@ function safeEqual(a, b) {
  */
 export function sanitizeName(raw) {
   return String(raw == null ? '' : raw)
+    .normalize('NFC') // item 195: NFD "Jose\u0301" and NFC "José" are the same name
     .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
     .replace(/[\u200b-\u200f\u2028\u2029\ufeff]/g, '')
     .replace(/\s+/g, ' ')

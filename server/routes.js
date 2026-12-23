@@ -1588,6 +1588,8 @@ export function createRoutes() {
     for (const r of API_ROUTES) {
       if (r.re.test(p)) allowed.add(r.method);
     }
+    // Express answers HEAD wherever GET is routed (item 193).
+    if (allowed.has('GET')) allowed.add('HEAD');
     if (allowed.size) {
       const allowHeader = [...allowed, 'OPTIONS'].join(', ');
       try { res.set('Allow', allowHeader); } catch {}

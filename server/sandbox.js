@@ -292,7 +292,9 @@ export async function diffFiles(dir, baseSha = 'origin/main', sha = 'FETCH_HEAD'
 // ---------------------------------------------------------------------------
 let gcInFlight = false;
 let gcJobsSince = 0;
-let gcLastAt = 0;
+// Seed at module load (item 194): with 0, a fresh process ran gc on its very first
+// gate job regardless of `minJobs`, because `now - 0 < minIntervalMs` is false.
+let gcLastAt = Date.now();
 
 /** Count one completed gate job; gc runs at most every `minJobs` jobs or `minIntervalMs`. */
 export function noteGateJob() {
