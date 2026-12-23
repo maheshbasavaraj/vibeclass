@@ -17,7 +17,9 @@ let lastStateSig = '';
 export function attachWs(server) {
   if (!server || typeof server.on !== 'function') return;
   if (!wss) {
-    wss = new WebSocketServer({ noServer: true, clientTracking: true });
+    // Cap inbound frames (ws default is 100 MiB) — the largest legitimate message
+    // is a few KB, so 64 KiB rejects oversized frames with close code 1009.
+    wss = new WebSocketServer({ noServer: true, clientTracking: true, maxPayload: 64 * 1024 });
     wss.on('connection', handleConnection);
     wss.on('error', () => {});
   }
@@ -112,7 +114,12 @@ function handleConnection(ws, req, info) {
   roles.set(ws, info || { role: 'spectator', studentId: null, name: null });
   ws.isAlive = true;
   ws.on('pong', () => { ws.isAlive = true; });
-  ws.on('error', () => { dropSocket(ws); });
+  ws.on('error', () => {
+    // A protocol error (e.g. 1009 frame too big) is already closing the socket —
+    // let ws finish the close handshake instead of killing it (client would see 1006).
+    if (ws.readyState === WebSocket.CLOSING) return;
+    dropSocket(ws);
+  });
   ws.on('close', () => { roles.delete(ws); });
   ws.on('message', (raw) => {
     // Never crash on bad frames.

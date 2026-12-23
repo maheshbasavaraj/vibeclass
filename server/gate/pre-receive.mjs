@@ -96,7 +96,7 @@ function changedFiles(newrev, oldrev) {
   }
 }
 
-/** Sum of blob sizes for the given paths at newrev (single ls-tree call). */
+/** Sum of blob sizes for the given paths at newrev (single ls-tree call); null when it cannot be computed. */
 function totalBytes(newrev, files) {
   if (!files.length) return 0;
   const wanted = new Set(files);
@@ -104,7 +104,7 @@ function totalBytes(newrev, files) {
   try {
     out = git(['ls-tree', '-r', '-l', '-z', newrev]);
   } catch {
-    return 0;
+    return null; // fail closed: an unmeasurable push must not bypass the size cap
   }
   let total = 0;
   for (const rec of out.split('\0')) {
@@ -191,6 +191,9 @@ for (const line of lines) {
     fail(`push rejected: ${files.length} changed files exceeds the limit of ${MAX_FILES} files per push. Split the work or remove generated files.`);
   }
   const bytes = totalBytes(newrev, files);
+  if (bytes === null) {
+    fail('push rejected: could not measure the size of the changed files (git ls-tree failed), so the 2 MB per-push limit cannot be enforced. Try pushing again.');
+  }
   if (bytes > MAX_BYTES) {
     fail(`push rejected: changed files total ${(bytes / 1048576).toFixed(2)} MB, over the ${MAX_BYTES / 1048576} MB limit per push. Remove large or binary files.`);
   }

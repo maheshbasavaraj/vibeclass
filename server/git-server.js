@@ -416,6 +416,7 @@ export async function handleGit(req, res) {
     const method = String(req.method || 'GET').toUpperCase();
     if (method !== 'GET' && method !== 'POST') {
       try { req.resume(); } catch {}
+      try { res.setHeader('Allow', 'GET, POST'); } catch {}
       sendJsonError(res, 405, 'Method not allowed');
       return;
     }
@@ -486,11 +487,23 @@ export async function handleGit(req, res) {
     const chunks = [];
     let outBytes = 0;
     let stderr = '';
+    let capped = false;
     const timer = setTimeout(() => {
       killChild(child);
       respond(504, { 'Content-Type': 'text/plain; charset=utf-8' }, Buffer.from('git backend timed out\n'));
     }, BACKEND_TIMEOUT_MS);
     if (timer.unref) timer.unref();
+
+    // Client went away before the response was sent → stop the backend instead of
+    // letting it buffer up to the timeout.
+    const onResClose = () => {
+      if (responded) return;
+      clearTimeout(timer);
+      killChild(child);
+      unregisterChild(child);
+      logEvent('warn', 'git_client_aborted', { path: cgiPath, user: auth.name });
+    };
+    res.on('close', onResClose);
 
     child.on('error', (err) => {
       clearTimeout(timer);
@@ -499,10 +512,20 @@ export async function handleGit(req, res) {
       respond(500, { 'Content-Type': 'text/plain; charset=utf-8' }, Buffer.from('git backend failed to start\n'));
     });
     child.stdout.on('data', (d) => {
-      if (outBytes < 64 * 1024 * 1024) {
-        chunks.push(d);
-        outBytes += d.length;
+      if (capped) return;
+      if (outBytes + d.length > 64 * 1024 * 1024) {
+        // Never serve a truncated CGI response as 200 — kill the backend and 502.
+        capped = true;
+        chunks.length = 0;
+        clearTimeout(timer);
+        killChild(child);
+        unregisterChild(child);
+        logEvent('error', 'git_backend_too_large', { path: cgiPath, user: auth.name });
+        respond(502, { 'Content-Type': 'text/plain; charset=utf-8' }, Buffer.from('git backend response too large\n'));
+        return;
       }
+      chunks.push(d);
+      outBytes += d.length;
     });
     child.stderr.on('data', (d) => {
       if (stderr.length < 8000) stderr += d.toString('utf8');
