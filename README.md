@@ -168,4 +168,5 @@ Requirements: **Node 24** (ESM everywhere). Runtime deps: `express` and `ws` in 
 - [docs/SECURITY.md](docs/SECURITY.md) — tokens in URLs, the teacher PIN, LAN exposure, what is **not** protected
 - [docs/SYNC-STRATEGY.md](docs/SYNC-STRATEGY.md) — why smart-HTTP git + merge queue, and how every failure mode is contained
 - [docs/CONTRACT.md](docs/CONTRACT.md) — internal build contract: state shape, module APIs, template/feature contract
-- [docs/IMPROVEMENTS.md](docs/IMPROVEMENTS.md) — the 100-point improvement backlog
+- [docs/IMPROVEMENTS.md](docs/IMPROVEMENTS.md) — the improvement backlog (226 items, 10 waves)
+- [docs/reports/](docs/reports/) — full business + technical project report (`.md`, `.docx`), 19-slide overview deck (`.pptx`) and a 5-minute narrated briefing (`.mp3` + script)
