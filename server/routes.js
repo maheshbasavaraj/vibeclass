@@ -361,6 +361,18 @@ export function csvCell(v) {
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
+/**
+ * Failure path for the /live mount: never swallow a serveLive failure silently (item 216).
+ */
+export function handleLiveFailure(err, res) {
+  try {
+    logEvent('warn', `live_route_failed ${err && err.message ? String(err.message).slice(0, 200) : 'unknown error'}`);
+  } catch {}
+  try {
+    if (!res.headersSent) res.status(404).type('text/plain').send('Live preview is not available yet');
+  } catch {}
+}
+
 export function createRoutes() {
   const router = express.Router();
 
@@ -1652,9 +1664,7 @@ export function createRoutes() {
         if (typeof deploy.serveLive !== 'function') throw new Error('serveLive missing');
         deploy.serveLive(req, res);
       })
-      .catch(() => {
-        if (!res.headersSent) res.status(404).type('text/plain').send('Live preview is not available yet');
-      });
+      .catch((err) => handleLiveFailure(err, res));
   });
 
   // ----- Static dashboard --------------------------------------------------
@@ -1667,6 +1677,12 @@ export function createRoutes() {
     if (req.method !== 'GET' && req.method !== 'HEAD') return next();
     if (req.path.startsWith('/api/')) return next();
     if (req.path.startsWith('/git/') || req.path.startsWith('/live/')) return next();
+    // An unknown path that looks like a file (/main.jss, /favicon.ico) is a missing asset,
+    // not a client-side route: answer 404 so the browser reports a failed script load
+    // instead of parsing index.html as JavaScript (item 211).
+    if (/\.[a-z0-9]{1,8}$/i.test(req.path) && !/\.html?$/i.test(req.path)) {
+      return res.status(404).type('text/plain').send('Not found');
+    }
     if (fs.existsSync(webIndex)) {
       return res.sendFile(webIndex, (err) => {
         if (err) next();

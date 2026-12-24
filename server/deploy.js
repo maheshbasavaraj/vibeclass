@@ -75,6 +75,16 @@ export function writeJsonAtomic(file, obj) {
   if (file === pointerPath()) pointerCache = { key: '', value: null, checkedAt: 0 };
 }
 
+function statWarned(err) {
+  const key = `stat:${pointerPath()}`;
+  const sig = `${err?.code || ''}:${String(err?.message || err)}`;
+  if (readWarned.get(key) === sig) return;
+  readWarned.set(key, sig);
+  try {
+    logEvent('warn', 'deploy_stat_failed', { path: pointerPath(), error: String(err?.message || err).slice(0, 200) });
+  } catch { /* logging must never break the live view */ }
+}
+
 function readPointer() {
   const now = Date.now();
   if (pointerCache.checkedAt && now - pointerCache.checkedAt < POINTER_TTL_MS) return pointerCache.value;
@@ -82,10 +92,19 @@ function readPointer() {
   try {
     const st = fs.statSync(pointerPath());
     key = `${st.mtimeMs}:${st.size}`;
-  } catch {
-    pointerCache = { key: '', value: null, checkedAt: now };
-    return null;
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      pointerCache = { key: '', value: null, checkedAt: now };
+      return null;
+    }
+    // A transient stat failure (EACCES / EBUSY / EMFILE — e.g. a backup tool holding the
+    // file on Windows) is not "nothing deployed": keep serving the last known pointer and
+    // leave a (deduped) clue instead of blanking the live view for the next TTL (item 209).
+    statWarned(err);
+    pointerCache = { key: pointerCache.key, value: pointerCache.value, checkedAt: now };
+    return pointerCache.value;
   }
+  readWarned.delete(`stat:${pointerPath()}`);
   if (pointerCache.key === key && pointerCache.value) {
     pointerCache.checkedAt = now;
     return pointerCache.value;

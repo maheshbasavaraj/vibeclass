@@ -29,14 +29,20 @@ function safeEqual(a, b) {
  * collapse whitespace, cap at 32 chars. Returns '' when nothing usable remains.
  */
 export function sanitizeName(raw) {
-  return String(raw == null ? '' : raw)
+  let out = String(raw == null ? '' : raw)
     .normalize('NFC') // item 195: NFD "Jose\u0301" and NFC "José" are the same name
     .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
     .replace(/[\u200b-\u200f\u2028\u2029\ufeff]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, NAME_MAX)
-    .trim();
+    .slice(0, NAME_MAX);
+  // The slice counts UTF-16 units, so a 32-unit name ending in an emoji was cut in the
+  // middle of the surrogate pair, leaving a lone high surrogate in the stored name
+  // (renders as a replacement glyph, and does not survive JSON round-trips cleanly) — drop
+  // the orphaned half instead (item 208).
+  const last = out.charCodeAt(out.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) out = out.slice(0, -1);
+  return out.trim();
 }
 
 function cleanName(raw) {
@@ -62,7 +68,15 @@ export function uniqueStudentName(existingNames, rawBase) {
     const cand = `${stem}${suffix}`;
     if (!taken.has(cand.toLowerCase())) return cand;
   }
-  return base;
+  // Every numbered variant is taken — fall back to a random tag checked against the
+  // taken set instead of returning the colliding base name (item 215).
+  for (let i = 0; i < 100; i += 1) {
+    const suffix = ` #${crypto.randomBytes(3).toString('hex')}`;
+    const stem = base.slice(0, Math.max(1, NAME_MAX - suffix.length)).trim();
+    const cand = `${stem}${suffix}`;
+    if (!taken.has(cand.toLowerCase())) return cand;
+  }
+  return cleanName(`${base.slice(0, Math.max(1, NAME_MAX - 10))}${Date.now().toString(36)}`);
 }
 
 export async function createStudent(rawName) {

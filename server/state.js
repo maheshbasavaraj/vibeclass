@@ -379,14 +379,17 @@ async function persist({ backup = true } = {}) {
   }
 }
 
-/** Read + parse a JSON state file: object on success, undefined when missing, null when corrupt. */
+/** Distinct result for a state file that exists but could not be read (locked/permission). */
+export const STATE_READ_ERROR = Symbol('STATE_READ_ERROR');
+
+/** Read + parse a JSON state file: object on success, undefined when missing, null when corrupt, STATE_READ_ERROR when unreadable. */
 async function readStateFile(file) {
   let raw;
   try {
     raw = await fsp.readFile(file, 'utf8');
   } catch (err) {
     if (err && err.code === 'ENOENT') return undefined;
-    return null;
+    return STATE_READ_ERROR;
   }
   try {
     const obj = JSON.parse(raw);
@@ -447,7 +450,23 @@ export async function initStore() {
 
   let loaded = null;
   let recoveredFromBackup = false;
-  const main = await readStateFile(CONFIG.stateFile);
+  let main = await readStateFile(CONFIG.stateFile);
+  if (main === STATE_READ_ERROR) {
+    // A transient lock/permission error is NOT corruption: retry instead of quarantining
+    // a healthy state.json and restoring an older backup (item 213).
+    for (let attempt = 0; attempt < 3 && main === STATE_READ_ERROR; attempt += 1) {
+      await new Promise((r) => setTimeout(r, 100 * (attempt + 1)));
+      main = await readStateFile(CONFIG.stateFile);
+    }
+    if (main === STATE_READ_ERROR) {
+      try {
+        console.error(`[state] state.json could not be read after retries — refusing to quarantine it (${CONFIG.stateFile})`);
+      } catch {}
+      const err = new Error('state.json is unreadable (locked or permission denied)');
+      err.code = 'STATE_READ_FAILED';
+      throw err;
+    }
+  }
   if (main && typeof main === 'object') {
     loaded = main;
   } else if (main === null) {
@@ -457,6 +476,7 @@ export async function initStore() {
     } catch {}
     for (let i = 1; i <= BACKUP_COUNT; i += 1) {
       const b = await readStateFile(`${CONFIG.stateFile}.bak${i}`);
+      if (b === STATE_READ_ERROR) continue;
       if (b && typeof b === 'object') {
         loaded = b;
         recoveredFromBackup = true;

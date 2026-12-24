@@ -48,6 +48,10 @@ export function redactSecrets(input) {
 }
 
 const pendingWrites = new Set();
+// A stalled disk (full, locked file) would otherwise grow this set without bound —
+// cap the in-flight appends and drop-with-one-warning beyond the cap (item 214).
+const MAX_PENDING_WRITES = Number(process.env.VC_LOG_MAX_PENDING) > 0 ? Number(process.env.VC_LOG_MAX_PENDING) : 500;
+let dropWarned = false;
 
 /** Resolve once every queued log write has hit disk (call before process.exit). */
 export async function flushLogs() {
@@ -80,9 +84,19 @@ function appendLine(line) {
         }
       }
     }
+    if (pendingWrites.size >= MAX_PENDING_WRITES) {
+      if (!dropWarned) {
+        dropWarned = true;
+        try {
+          process.stderr.write(`[logger] ${MAX_PENDING_WRITES} log writes pending — dropping new lines until the disk catches up\n`);
+        } catch { /* ignore */ }
+      }
+      return;
+    }
     const p = fsp.appendFile(f, `${line}\n`, 'utf8').then(
       () => {
         fileWarned = false;
+        dropWarned = false;
       },
       (err) => {
         warnFileError(err);

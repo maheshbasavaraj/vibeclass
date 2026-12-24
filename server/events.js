@@ -69,6 +69,11 @@ export function attachWs(server) {
   }
 }
 
+/** The live WebSocketServer (diagnostics / tests); null before attachWs or after closeWs. */
+export function getWss() {
+  return wss;
+}
+
 /** Stop the heartbeat and close every socket (graceful shutdown). */
 export function closeWs() {
   try {
@@ -90,6 +95,10 @@ export function closeWs() {
   try {
     roles.clear();
   } catch {}
+  // A re-attach must start fresh: otherwise the stale signature suppresses the first
+  // snapshot and the stale timestamp throttles the first flush (item 212).
+  lastStateSig = '';
+  lastFlushAt = 0;
   wss = null;
 }
 
@@ -172,6 +181,20 @@ export function getOnlineIds() {
   return ids;
 }
 
+// A frozen tab (laptop lid closed, a paused debugger) stops reading; ws keeps queueing in
+// memory, and at 10 Hz with a full snapshot that grows without bound. Skip sockets that are
+// already this far behind and drop the ones that are hopeless (item 210).
+export const SEND_BUFFER_SKIP = 1024 * 1024;
+export const SEND_BUFFER_DROP = 8 * 1024 * 1024;
+
+/** 'send' | 'skip' | 'drop' for one socket based on its queued outbound bytes. */
+export function sendDecision(ws) {
+  const buffered = Number(ws && ws.bufferedAmount) || 0;
+  if (buffered >= SEND_BUFFER_DROP) return 'drop';
+  if (buffered >= SEND_BUFFER_SKIP) return 'skip';
+  return 'send';
+}
+
 export function broadcast(type, data) {
   if (!wss) return;
   let payload;
@@ -182,7 +205,14 @@ export function broadcast(type, data) {
   }
   for (const ws of wss.clients) {
     try {
-      if (ws.readyState === WebSocket.OPEN) ws.send(payload);
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      const decision = sendDecision(ws);
+      if (decision === 'drop') {
+        dropSocket(ws);
+        continue;
+      }
+      if (decision === 'skip') continue;
+      ws.send(payload);
     } catch {
       dropSocket(ws);
     }

@@ -171,7 +171,10 @@ export function serveFile(req, res, abs, opts = {}) {
   const method = String(req.method || 'GET').toUpperCase();
   const isHead = method === 'HEAD';
 
-  if (!noStore && method === 'GET' && etagMatches(req.headers && req.headers['if-none-match'], entry.etag)) {
+  // HEAD is answered like GET without a body (RFC 9110 §9.3.2), so a conditional HEAD
+  // must revalidate to 304 as well — otherwise HEAD/If-None-Match reports 200 with a
+  // Content-Length and cache validators disagree (item 207).
+  if (!noStore && (method === 'GET' || isHead) && etagMatches(req.headers && req.headers['if-none-match'], entry.etag)) {
     res.writeHead(304, { ETag: entry.etag, 'Cache-Control': cacheControl, ...(headers.Vary ? { Vary: headers.Vary } : {}) });
     res.end();
     return true;
