@@ -15,7 +15,7 @@ const MAX_BODY_BYTES = 32 * 1024 * 1024; // 32 MB push/request buffer cap
 const BACKEND_TIMEOUT_MS = 120000;
 const ZERO = '0000000000000000000000000000000000000000';
 
-function gitExec(args, { cwd = CONFIG.rootDir, timeoutMs = 60000, env = {} } = {}) {
+export function gitExec(args, { cwd = CONFIG.rootDir, timeoutMs = 60000, env = {} } = {}) {
   return new Promise((resolve) => {
     let child;
     try {
@@ -44,6 +44,8 @@ function gitExec(args, { cwd = CONFIG.rootDir, timeoutMs = 60000, env = {} } = {
       killChild(child);
       finish({ ok: false, code: -2, stdout, stderr: `${stderr}\n[timeout after ${timeoutMs}ms]` });
     }, timeoutMs);
+    // Don't let a pending git command's timeout hold the event loop open through shutdown (item 218).
+    if (timer.unref) timer.unref();
     child.stdout.on('data', (d) => { if (stdout.length < 200000) stdout += d.toString('utf8'); });
     child.stderr.on('data', (d) => { if (stderr.length < 200000) stderr += d.toString('utf8'); });
     child.on('error', (err) => finish({ ok: false, code: -1, stdout, stderr: `${stderr}\n${err?.message || err}` }));

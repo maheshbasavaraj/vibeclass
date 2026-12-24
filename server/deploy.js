@@ -33,7 +33,10 @@ function historyPath() {
 // corrupt pointer re-read on every TTL expiry warns once instead of every 500 ms.
 const readWarned = new Map();
 
-function readJson(file, fallback) {
+/** Distinct result for a file that exists but could not be read (locked / EISDIR / EACCES). */
+export const DEPLOY_READ_ERROR = Symbol('DEPLOY_READ_ERROR');
+
+function readJson(file, fallback, opts = {}) {
   try {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
     readWarned.delete(file);
@@ -41,7 +44,9 @@ function readJson(file, fallback) {
   } catch (err) {
     // Missing file is the normal "nothing deployed yet" case; anything else (corrupt JSON,
     // EACCES, EISDIR) means a file that exists cannot be read → leave a server-side clue.
-    if (!err || err.code !== 'ENOENT') {
+    const parseErr = err instanceof SyntaxError;
+    const missing = err && err.code === 'ENOENT';
+    if (!missing) {
       let sig = `${err?.code || ''}:${String(err?.message || err)}`;
       try { const st = fs.statSync(file); sig += `:${st.mtimeMs}:${st.size}`; } catch { /* gone */ }
       if (readWarned.get(file) !== sig) {
@@ -51,6 +56,10 @@ function readJson(file, fallback) {
         } catch { /* logging must never break the live view */ }
       }
     }
+    // A transient read error (not "file deleted", not genuinely corrupt JSON) must not be
+    // mistaken for "nothing deployed" — callers that can keep a previous value ask for the
+    // sentinel instead of the fallback (item 220).
+    if (opts.keepOnReadError && !missing && !parseErr) return DEPLOY_READ_ERROR;
     return fallback;
   }
 }
@@ -109,7 +118,14 @@ function readPointer() {
     pointerCache.checkedAt = now;
     return pointerCache.value;
   }
-  const p = readJson(pointerPath(), null);
+  const p = readJson(pointerPath(), null, { keepOnReadError: true });
+  if (p === DEPLOY_READ_ERROR) {
+    // The pointer file changed but could not be read right now (locked / replaced by a dir):
+    // keep serving the last known pointer and retry on the next call instead of blanking
+    // the live view with a cached `null` for a full TTL (item 220).
+    pointerCache = { key: pointerCache.key, value: pointerCache.value, checkedAt: 0 };
+    return pointerCache.value;
+  }
   let value = null;
   if (p && typeof p === 'object' && p.dir && fs.existsSync(path.join(p.dir, 'index.html'))) value = p;
   pointerCache = { key, value, checkedAt: now };

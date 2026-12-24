@@ -109,13 +109,12 @@ async function shutdown(signal) {
   try {
     server.close();
   } catch {}
-  // Never hang forever on a stuck keep-alive socket.
+  // Never hang forever on a stuck keep-alive socket — or on a log append that never lands.
   const deadline = setTimeout(() => {
     try {
       process.exit(0);
     } catch {}
   }, 4000);
-  if (deadline.unref) deadline.unref();
   try {
     await flushState();
   } catch {}
@@ -123,9 +122,13 @@ async function shutdown(signal) {
     if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
   } catch {}
   try {
-    clearTimeout(deadline);
     logEvent('info', 'shutdown: complete');
+    // Keep the hard deadline armed across flushLogs(): a stalled log write must not make
+    // shutdown hang forever now that the timer used to be cleared before flushing (item 221).
     await flushLogs();
+  } catch {}
+  try {
+    clearTimeout(deadline);
   } catch {}
   try {
     process.exit(0);

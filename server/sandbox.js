@@ -75,6 +75,9 @@ export function runCmd(cmd, args = [], opts = {}) {
       killChild(child);
       finish(-1, { timedOut: true, stderr: stderr + `\n[timeout after ${timeoutMs}ms]` });
     }, timeoutMs);
+    // The spawned child keeps the loop alive while it runs; an unref'd timeout must not
+    // hold the process open by itself after shutdown (item 219).
+    if (timer.unref) timer.unref();
 
     child.stdout?.on('data', (d) => {
       if (done) return;

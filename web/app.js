@@ -2287,12 +2287,20 @@ function setupSteps(task) {
   ];
 }
 
-async function fetchBriefText(id) {
-  const res = await fetch(`/api/tasks/${encodeURIComponent(id)}/brief`, { cache: 'no-store' });
-  if (!res.ok) throw new Error(`brief ${res.status}`);
-  const text = await res.text();
-  if (!text || !text.trim()) throw new Error('empty brief');
-  return text.trimEnd();
+async function fetchBriefText(id, timeoutMs = 8000) {
+  // A half-open connection must not leave the brief modal spinning forever (item 217);
+  // the caller falls back to the locally composed brief when this throws.
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const res = await fetch(`/api/tasks/${encodeURIComponent(id)}/brief`, { cache: 'no-store', signal: ctl.signal });
+    if (!res.ok) throw new Error(`brief ${res.status}`);
+    const text = await res.text();
+    if (!text || !text.trim()) throw new Error('empty brief');
+    return text.trimEnd();
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function composeBrief(task) {
