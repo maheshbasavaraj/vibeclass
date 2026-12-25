@@ -58,7 +58,9 @@ function findStudent(state, remoteUser) {
   if (!remoteUser) return null;
   const students = state && state.students && typeof state.students === 'object' ? state.students : {};
   for (const s of Object.values(students)) {
-    if (s && typeof s === 'object' && (s.id === remoteUser || s.name === remoteUser)) return s;
+    // REMOTE_USER is always the student id. Matching on the display name too would let a
+    // student named like another student's id (e.g. "s2") be attributed the wrong owner.
+    if (s && typeof s === 'object' && s.id === remoteUser) return s;
   }
   return null;
 }

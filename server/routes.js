@@ -677,6 +677,9 @@ export function createRoutes() {
         '',
       ];
       res.set('Content-Type', 'text/plain; charset=utf-8');
+      // Briefs are generated live from mutable state (description, allowedFiles, criteria):
+      // a cached copy would go stale as soon as the teacher edits the task.
+      res.set('Cache-Control', 'no-store');
       return res.send(lines.join('\n'));
     })
   );

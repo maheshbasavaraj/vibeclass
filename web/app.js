@@ -392,9 +392,20 @@ async function api(path, { method = 'GET', body, teacher = true, student = true,
   return data;
 }
 
+// Request sequencing for /api/state: WS-open, manual refresh and teacher actions fire
+// overlapping fetches, and without this an older slow response would overwrite a newer
+// snapshot (state visibly jumping backwards, e.g. a just-merged task reverting).
+const stateFetch = { issued: 0, applied: 0 };
+
 async function refreshState() {
+  const seq = ++stateFetch.issued;
   const data = await api('/api/state');
-  if (data && typeof data === 'object') applyState(data);
+  // A newer response already landed while this one was in flight — drop the stale copy.
+  if (seq < stateFetch.applied) return data;
+  if (data && typeof data === 'object') {
+    stateFetch.applied = seq;
+    applyState(data);
+  }
   return data;
 }
 
@@ -659,6 +670,10 @@ function showToast(text, level = 'info', opts = {}) {
     remaining -= Date.now() - start;
   });
   el.addEventListener('mouseleave', () => {
+    // Re-arming without clearing would leave the previous dismiss timer running, so a
+    // leave→leave (or leave during the exit animation) sequence dismisses at the wrong
+    // time and leaks a timer past removal.
+    clearTimeout(timer);
     start = Date.now();
     timer = setTimeout(() => dismissToast(el), Math.max(800, remaining));
   });

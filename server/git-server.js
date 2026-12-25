@@ -183,7 +183,9 @@ async function processPushLog() {
     if (ZERO === newrev) continue; // deleted ref
     if (!refname.startsWith('refs/heads/task-')) continue;
     const user = userRaw.trim();
-    const student = students.find((s) => s.name === user || s.id === user);
+    // The push log records the Basic-auth user, which is always the student id — never
+    // match on the display name (a name equal to another student's id misattributes pushes).
+    const student = students.find((s) => s.id === user);
     if (!student) continue;
     await notifyBranchPush({ id: student.id, name: student.name }, refname.replace('refs/heads/', ''), newrev);
   }

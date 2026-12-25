@@ -203,7 +203,7 @@ curl -s -X POST $BASE/api/join -H 'content-type: application/json' -d '{"name":"
 
 ### `GET /api/tasks/:id/brief`
 
-Plain-text task brief (`text/plain; charset=utf-8`). Accepts an optional `?token=` but does not require it.
+Plain-text task brief (`text/plain; charset=utf-8`). Accepts an optional `?token=` but does not require it. Always sent with `Cache-Control: no-store` — the brief is generated live from task state, so a cached copy would go stale as soon as the teacher edits the task.
 
 ```bash
 curl -s "$BASE/api/tasks/1/brief"

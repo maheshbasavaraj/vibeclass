@@ -56,8 +56,15 @@ export function limiterSize() {
   return buckets.size;
 }
 
-/** Drop map entries whose timestamp is at least maxAgeMs old; returns how many were removed. */
-export function pruneExpired(map, now = Date.now(), maxAgeMs = 0) {
+/**
+ * Drop map entries whose timestamp is at least maxAgeMs old; returns how many were removed.
+ * `maxAgeMs` is required and must be a positive finite number: defaulting it to 0 (or
+ * accepting NaN / a negative window) would delete every entry on a bare call.
+ */
+export function pruneExpired(map, now = Date.now(), maxAgeMs) {
+  if (typeof maxAgeMs !== 'number' || !Number.isFinite(maxAgeMs) || maxAgeMs <= 0) {
+    throw new TypeError('pruneExpired: maxAgeMs must be a positive finite number');
+  }
   let removed = 0;
   for (const [key, ts] of map) {
     if (!(now - ts < maxAgeMs)) {
